@@ -19,6 +19,9 @@ The timestamp must be within five minutes, and a nonce is accepted only once.
    ``tx_hash`` (the raw 32 bytes). Glashaus appends the entries to the chain. Debits of
    members who want to confirm first (or who sign only with passkeys) wait for them.
 
+A system can cancel what it booked itself with ``kind: "reversal"`` and ``reverses`` set to
+the Idempotency-Key it used for the original (scope ``reversal``).
+
 Members are named by their Authentik subject (``user_uid``); an account is created on
 first mention. The ``Idempotency-Key`` header (e.g. ``bubble:booking:42``) makes retries
 safe: preparing again returns the same payloads.
@@ -46,7 +49,14 @@ from glashaus.categories import CATEGORIES
 from glashaus.config import get_settings
 from glashaus.ledger import flows, pending
 from glashaus.ledger.service import LedgerError, build_payload, find_by_idempotency_key
-from glashaus.models import Account, AccountCategory, PreparedStatus, PreparedTxn, ServiceKey
+from glashaus.models import (
+    Account,
+    AccountCategory,
+    PreparedStatus,
+    PreparedTxn,
+    ServiceKey,
+    Txn,
+)
 from glashaus.queries import prepared_dict, txn_dict
 
 router = APIRouter(prefix="/api/v1/service", tags=["service"])
@@ -161,7 +171,7 @@ class ShareRef(MemberRef):
 
 
 class PrepareIn(BaseModel):
-    kind: Literal["transfer", "booking_payment", "split", "house_payout"]
+    kind: Literal["transfer", "booking_payment", "split", "house_payout", "reversal"]
     reason: str = Field(min_length=1, max_length=500)
     category: str = "other"
     source_ref: str | None = Field(default=None, max_length=150)
@@ -172,6 +182,8 @@ class PrepareIn(BaseModel):
     participants: list[ShareRef] = Field(default_factory=list, max_length=200)
     # house_payout: the house bank pays `recipient`; `actor` is who approved it (optional).
     actor: MemberRef | None = None
+    # reversal: the Idempotency-Key this system used for the transaction to cancel.
+    reverses: str | None = Field(default=None, max_length=150)
 
 
 def _plans(db: Session, body: PrepareIn, service: Service, key: str) -> list[dict]:
@@ -216,6 +228,24 @@ def _plans(db: Session, body: PrepareIn, service: Service, key: str) -> list[dic
         if not plans:
             raise HTTPException(422, "Nobody to charge.")
         return plans
+    if body.kind == "reversal":
+        original = find_by_idempotency_key(db, f"{service.name}:{body.reverses or ''}")
+        if original is None:
+            raise HTTPException(404, "No transaction of this system with that key.")
+        if original.kind == "reversal":
+            raise HTTPException(422, "A reversal cannot be reversed; book again instead.")
+        if db.scalars(select(Txn.id).where(Txn.reverses_id == original.id)).first():
+            raise HTTPException(409, "Already reversed.")
+        return [
+            {
+                "entries": [(p.account, -p.amount_cents) for p in original.postings],
+                "initiator": original.initiator,
+                "key": key,
+                "confirm_by": None,
+                "enforce_overdraft": False,
+                "reverses": original,
+            }
+        ]
     # house_payout
     if body.recipient is None or body.amount_cents is None:
         raise HTTPException(422, "recipient and amount_cents are required.")
@@ -264,7 +294,8 @@ def prepare(
                     category=body.category,
                     unit=settings.unit,
                     source_system=service.name,
-                    source_ref=group,
+                    source_ref=plan["reverses"].id if plan.get("reverses") else group,
+                    reverses_id=plan["reverses"].id if plan.get("reverses") else None,
                 )
                 existing = pending.prepare(
                     db,

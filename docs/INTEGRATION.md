@@ -24,6 +24,7 @@ The Kassa-Team adds the public key on the Kassa-Team page ("Verbundene Systeme")
 | `transfer` | payer → recipient, e.g. a voluntary payment for a free item | bubble |
 | `split` | participants → payer, e.g. the costs of an event or a meal | bubble |
 | `house_payout` | house bank → member, e.g. cleaning or a small repair | meldesystem |
+| `reversal` | cancel a transaction this system booked itself | bubble (payment corrected) |
 
 The key id shown after registering goes into the `X-Glashaus-Key` header.
 
@@ -81,6 +82,13 @@ participant gets one transaction; all share `source_ref` as the group.
 ```
 
 The rate (THC per hour) is the calling system's business; Glashaus books the amount.
+
+```json
+{"kind": "reversal", "reason": "Betrag korrigiert", "reverses": "booking:42:payment:0"}
+```
+
+`reverses` is the `Idempotency-Key` the system used for the original. Only transactions booked
+by the same system can be reversed this way.
 
 ## Minimal Python client
 

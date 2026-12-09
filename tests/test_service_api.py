@@ -195,3 +195,36 @@ def test_split_waits_for_members_who_confirm(app, bubble):
     assert r.status_code == 200, r.text
     methods = sorted(s["method"] for s in r.json()["signatures"])
     assert methods == ["server", "service"]
+
+
+def test_service_reverses_its_own_booking(app):
+    admin, _ = client_for(app, "kassa", admin=True)
+    private = Ed25519PrivateKey.generate()
+    public = base64.b64encode(private.public_key().public_bytes_raw()).decode()
+    key_id = admin.post(
+        "/api/v1/service-keys",
+        json={"service": "bubble", "public_key": public, "scopes": "booking_payment reversal"},
+    ).json()["id"]
+    bubble = ServiceClient(app, "bubble", key_id, private)
+    original = bubble.book(booking(), "booking:0042:payment:0")[0]["txn"]
+    reversal = bubble.book(
+        {"kind": "reversal", "reason": "Betrag korrigiert", "reverses": "booking:0042:payment:0"},
+        "booking:0042:payment:0:reversal",
+    )[0]["txn"]
+    assert reversal["reverses"] == original["id"]
+    assert bubble.request("GET", "/api/v1/service/members/sub-anna").json()["balance_cents"] == 0
+    again = bubble.request(
+        "POST",
+        "/api/v1/service/transactions/prepare",
+        {"kind": "reversal", "reason": "x", "reverses": "booking:0042:payment:0"},
+        "booking:0042:payment:0:again",
+    )
+    assert again.status_code == 409
+    unknown = bubble.request(
+        "POST",
+        "/api/v1/service/transactions/prepare",
+        {"kind": "reversal", "reason": "x", "reverses": "not-mine-0000"},
+        "reverse:unknown",
+    )
+    assert unknown.status_code == 404
+    assert admin.get("/api/v1/chain/status").json()["ok"]
