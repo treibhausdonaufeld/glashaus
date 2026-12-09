@@ -31,8 +31,11 @@ The design and the roadmap are in [docs/DESIGN.md](docs/DESIGN.md).
 | House bank: payouts for house work (rate set outside Glashaus), levy split equally per member, manual with preview or automatic monthly below a threshold | ✅ |
 | Daily signed checkpoints, published via Apprise (e.g. a Matrix room), checked by `glashaus-verify` | ✅ |
 | Service API for bubble and meldesystem: signed requests, scopes, prepare → system signs → commit ([docs/INTEGRATION.md](docs/INTEGRATION.md)) | ✅ |
-| Passkeys and "passkey only" (schema and verifier ready, browser flow open) | next |
-| bubble client and ledger migration; meldesystem KASSE adapter | next |
+| Passkeys: register devices, sign debits in the browser, "passkey only" | ✅ |
+| bubble: booking payments pushed to Glashaus via the service API (`sharebubble/bubble`, branch `claude/elegant-newton-0t71ts`) | ✅ |
+| meldesystem prototype: hours per person on finished measures, `KASSE` adapter builds `house_payout` requests (simulated until the Nextcloud app) | ✅ |
+| Import of bubble's existing ledger history; event cost splits from bubble | next |
+| Ops: backups, tested PostgreSQL path, monitoring | next |
 
 ## Run it
 
