@@ -61,12 +61,17 @@ rights. **Never enable `GLASHAUS_DEV_LOGIN` in production.**
 
 ### Production (single container)
 
+Every push to `main` that passes CI publishes `ghcr.io/treibhausdonaufeld/glashaus:latest`
+(plus a `sha-<commit>` tag to pin a version). `compose.yaml` uses that image:
+
 ```bash
-docker compose up -d --build
+docker compose pull && docker compose up -d
 ```
 
-Data lives in the `/data` volume (SQLite, WAL mode). Back up `glashaus.db` with
-`sqlite3 glashaus.db ".backup backup.db"`, and keep `GLASHAUS_MASTER_KEY` somewhere safe:
+`docker compose up -d --build` builds it locally instead.
+
+Data lives in the `/data` volume (SQLite, WAL mode). Daily backups go to `/data/backups`;
+copy them off the host too. Keep `GLASHAUS_MASTER_KEY` somewhere safe:
 without it the server keys cannot sign any more (old signatures stay verifiable).
 
 Migrations (including the append-only triggers) run automatically at start. The PostgreSQL

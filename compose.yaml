@@ -1,7 +1,7 @@
 services:
   glashaus:
     build: .
-    image: glashaus:latest
+    image: ghcr.io/treibhausdonaufeld/glashaus:latest
     env_file: .env
     ports:
       - "8080:8080"

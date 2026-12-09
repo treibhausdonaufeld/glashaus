@@ -8,7 +8,8 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
     PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
-    GLASHAUS_DATABASE_URL=sqlite:////data/glashaus.db
+    GLASHAUS_DATABASE_URL=sqlite:////data/glashaus.db \
+    GLASHAUS_BACKUP_DIR=/data/backups
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
