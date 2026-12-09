@@ -97,6 +97,9 @@ import base64, hashlib, json, secrets, time
 import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+PREPARE = "/api/v1/service/transactions/prepare"
+COMMIT = "/api/v1/service/transactions/commit"
+
 
 class Glashaus:
     def __init__(self, base_url: str, service: str, key_id: str, private_key_b64: str):
@@ -122,19 +125,19 @@ class Glashaus:
         return response.json()
 
     def book(self, body: dict, idempotency_key: str) -> list[dict]:
-        items = self._call(
-            "POST", "/api/v1/service/transactions/prepare", body, idempotency_key
-        )["items"]
+        prepared = self._call("POST", PREPARE, body, idempotency_key)
+        items = prepared["items"]
         todo = [
-            {"id": i["id"],
-             "signature": base64.b64encode(self.key.sign(bytes.fromhex(i["tx_hash"]))).decode()}
-            for i in items if i["status"] == "awaiting_signature"
+            {"id": i["id"], "signature": self.sign_hash(i["tx_hash"])}
+            for i in items
+            if i["status"] == "awaiting_signature"
         ]
         if not todo:
             return items
-        return self._call(
-            "POST", "/api/v1/service/transactions/commit", {"signatures": todo}
-        )["items"]
+        return self._call("POST", COMMIT, {"signatures": todo})["items"]
+
+    def sign_hash(self, tx_hash: str) -> str:
+        return base64.b64encode(self.key.sign(bytes.fromhex(tx_hash))).decode()
 
     def member(self, user_uid: str) -> dict:
         return self._call("GET", f"/api/v1/service/members/{user_uid}")
