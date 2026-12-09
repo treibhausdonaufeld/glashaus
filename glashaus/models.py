@@ -116,6 +116,14 @@ class Account(Base):
     # When the member agreed that all their transactions are visible to everyone.
     consented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Debits by others above this amount wait for the member's confirmation. NULL = never.
+    debit_confirm_above_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Only passkey signatures may move money out of this account (not the server key).
+    passkey_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    # For levy targets (e.g. the house bank): collect from all members when the balance drops
+    # below the threshold, up to the target. NULL threshold = no automatic levy.
+    levy_threshold_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    levy_target_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # UI preference: "auto" (follow the device), "light" or "dark".
     ui_theme: Mapped[str] = mapped_column(String(10), default="auto", server_default="auto")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -142,6 +150,11 @@ class Account(Base):
         return self.type.default_overdraft_cents
 
 
+class KeyFormat(enum.StrEnum):
+    ED25519_RAW = "ed25519-raw"  # 32 raw bytes
+    SPKI_DER = "spki-der"  # DER SubjectPublicKeyInfo (passkeys: EC P-256, Ed25519 or RSA)
+
+
 class UserKey(Base):
     """A public key that can sign for an account. Keys are revoked, never deleted."""
 
@@ -151,12 +164,130 @@ class UserKey(Base):
     account_id: Mapped[str] = mapped_column(ForeignKey("account.id"))
     method: Mapped[str] = mapped_column(String(20))
     public_key: Mapped[bytes] = mapped_column(LargeBinary)
+    key_format: Mapped[str] = mapped_column(
+        String(20), default=KeyFormat.ED25519_RAW, server_default="ed25519-raw"
+    )
     # AES-GCM encrypted private key, only for method "server".
     encrypted_private_key: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    # Passkeys only.
+    credential_id: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    sign_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    label: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    __table_args__ = (Index("user_key_account_idx", "account_id", "method"),)
+    __table_args__ = (
+        Index("user_key_account_idx", "account_id", "method"),
+        Index("user_key_credential_idx", "credential_id", unique=True),
+    )
+
+
+class ServiceKey(Base):
+    """Key of a connected system (bubble, meldesystem) or of Glashaus itself ("glashaus").
+
+    Services sign transactions on behalf of a member who acted in that system. Only the
+    internal "glashaus" key has a server-held private part (for levies, checkpoints, imports).
+    """
+
+    __tablename__ = "service_key"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    service: Mapped[str] = mapped_column(String(40), index=True)
+    public_key: Mapped[bytes] = mapped_column(LargeBinary)
+    encrypted_private_key: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    # Space-separated permissions, e.g. "transfer split booking_payment".
+    scopes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    @property
+    def scope_set(self) -> set[str]:
+        return set(self.scopes.split())
+
+
+class PreparedStatus(enum.StrEnum):
+    AWAITING_SIGNATURE = "awaiting_signature"  # e.g. waiting for a passkey or a service
+    AWAITING_CONFIRMATION = "awaiting_confirmation"  # a debited member must confirm
+    COMMITTED = "committed"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    EXPIRED = "expired"
+
+
+class PreparedTxn(Base):
+    """A transaction whose payload is fixed and hashed but which is not in the chain yet.
+
+    Signatures are collected against ``tx_hash``; once complete, the transaction is committed
+    unchanged. Used for passkey signing, service prepare/commit and debits that need the
+    debited member's confirmation.
+    """
+
+    __tablename__ = "prepared_txn"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)  # = payload id
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    payload_json: Mapped[str] = mapped_column(Text)
+    tx_hash: Mapped[str] = mapped_column(String(64))
+    idempotency_key: Mapped[str] = mapped_column(String(200), unique=True)
+    initiator_id: Mapped[str] = mapped_column(ForeignKey("account.id"))
+    # Signature records collected so far (JSON list).
+    signatures_json: Mapped[str] = mapped_column(Text, default="[]")
+    # Account that still has to confirm (AWAITING_CONFIRMATION).
+    awaiting_account_id: Mapped[str | None] = mapped_column(
+        ForeignKey("account.id"), nullable=True, index=True
+    )
+    # Splits: all parts share a group id.
+    group_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    enforce_overdraft: Mapped[bool] = mapped_column(Boolean, default=True)
+    committed_txn_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by_id: Mapped[str | None] = mapped_column(ForeignKey("account.id"), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    initiator: Mapped[Account] = relationship(foreign_keys=[initiator_id], lazy="joined")
+
+
+class DisputeStatus(enum.StrEnum):
+    OPEN = "open"
+    ACCEPTED = "accepted"  # reversed
+    REJECTED = "rejected"
+    WITHDRAWN = "withdrawn"
+
+
+class Dispute(Base):
+    """A member objects to a transaction that touched their account."""
+
+    __tablename__ = "dispute"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    txn_id: Mapped[str] = mapped_column(ForeignKey("txn.id"), index=True)
+    opened_by_id: Mapped[str] = mapped_column(ForeignKey("account.id"))
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default=DisputeStatus.OPEN, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_by_id: Mapped[str | None] = mapped_column(ForeignKey("account.id"), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reversal_txn_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+    opened_by: Mapped[Account] = relationship(foreign_keys=[opened_by_id], lazy="joined")
+    resolved_by: Mapped[Account | None] = relationship(foreign_keys=[resolved_by_id], lazy="joined")
+
+
+class Checkpoint(Base):
+    """A signed statement of the chain head, published outside Glashaus (e.g. Matrix)."""
+
+    __tablename__ = "checkpoint"
+
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    entry_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[str] = mapped_column(String(32))
+    key_id: Mapped[str] = mapped_column(String(36))
+    signature: Mapped[str] = mapped_column(Text)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    publish_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class ChainHead(Base):

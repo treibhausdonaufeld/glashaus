@@ -13,13 +13,13 @@ chain. Passkeys (phase 2) remove that trust in the server for users who opt in.
 import base64
 import os
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from glashaus.models import Account, SignatureMethod, UserKey
+from glashaus.models import Account, ServiceKey, SignatureMethod, UserKey
 
 _NONCE_BYTES = 12
 
@@ -94,3 +94,62 @@ def sign_with_server_key(key: UserKey, master_key: bytes, message: bytes) -> str
     raw = _decrypt(master_key, key.account_id, key.encrypted_private_key)
     private = Ed25519PrivateKey.from_private_bytes(raw)
     return base64.b64encode(private.sign(message)).decode()
+
+
+# --- Service keys -------------------------------------------------------------------------
+
+SYSTEM_SERVICE = "glashaus"
+
+
+def active_service_keys(session: Session, service: str) -> list[ServiceKey]:
+    return list(
+        session.scalars(
+            select(ServiceKey)
+            .where(ServiceKey.service == service, ServiceKey.revoked_at.is_(None))
+            .order_by(ServiceKey.created_at.desc())
+        )
+    )
+
+
+def ensure_system_key(session: Session, master_key: bytes) -> ServiceKey:
+    """The key Glashaus itself signs with (scheduled levies, checkpoints, imports)."""
+    existing = active_service_keys(session, SYSTEM_SERVICE)
+    if existing:
+        return existing[0]
+    private = Ed25519PrivateKey.generate()
+    key = ServiceKey(
+        service=SYSTEM_SERVICE,
+        public_key=_public_bytes(private),
+        encrypted_private_key=_encrypt(
+            master_key, f"service:{SYSTEM_SERVICE}", private.private_bytes_raw()
+        ),
+        scopes="levy checkpoint import house_payout",
+    )
+    session.add(key)
+    session.flush()
+    return key
+
+
+def sign_with_system_key(key: ServiceKey, master_key: bytes, message: bytes) -> str:
+    if key.encrypted_private_key is None:
+        raise SigningKeyError("This service key has no server-held private part.")
+    raw = _decrypt(master_key, f"service:{key.service}", key.encrypted_private_key)
+    return base64.b64encode(Ed25519PrivateKey.from_private_bytes(raw).sign(message)).decode()
+
+
+def register_service_key(
+    session: Session, *, service: str, public_key_b64: str, scopes: str
+) -> ServiceKey:
+    """Register the public Ed25519 key of a connected system (bubble, meldesystem)."""
+    service = service.strip().lower()
+    if not service.isidentifier() or service == SYSTEM_SERVICE:
+        raise SigningKeyError("Invalid service name.")
+    try:
+        raw = base64.b64decode(public_key_b64, validate=True)
+        Ed25519PublicKey.from_public_bytes(raw)
+    except ValueError as exc:
+        raise SigningKeyError("The public key must be a base64 raw Ed25519 key.") from exc
+    key = ServiceKey(service=service, public_key=raw, scopes=" ".join(scopes.split()))
+    session.add(key)
+    session.flush()
+    return key

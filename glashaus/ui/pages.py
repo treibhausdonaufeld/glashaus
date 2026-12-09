@@ -1,6 +1,5 @@
 """NiceGUI pages. German UI; the house uses "du"."""
 
-import base64
 import json
 import uuid
 
@@ -17,8 +16,13 @@ from glashaus.config import get_settings
 from glashaus.db import session_scope
 from glashaus.ledger import flows
 from glashaus.ledger.export import check_database
-from glashaus.ledger.service import LedgerError, balance_cents, signature_record
-from glashaus.models import Account, AccountCategory, AccountType, Txn, TxnKind, UserKey
+from glashaus.ledger.service import (
+    LedgerError,
+    balance_cents,
+    keyring_for,
+    signature_record,
+)
+from glashaus.models import Account, AccountCategory, AccountType, Txn, TxnKind
 from glashaus.queries import (
     account_stats,
     accounts_with_balances,
@@ -558,22 +562,9 @@ def txn_page(request: Request, txn_id: str):
         # Re-verify this entry right here.
         payload = json.loads(txn.payload_json)
         hash_ok = tx_hash(payload) == txn.tx_hash
-        keys = {
-            k.id: {
-                "id": k.id,
-                "account_id": k.account_id,
-                "method": k.method,
-                "public_key": base64.b64encode(k.public_key).decode(),
-                "revoked_at": None,
-            }
-            for k in db.scalars(
-                select(UserKey).where(UserKey.id.in_([s.key_id for s in txn.signatures]))
-            )
-        }
-        sig_problems = [
-            verify_signature(signature_record(s), payload, txn.tx_hash, keys)
-            for s in txn.signatures
-        ]
+        records = [signature_record(sig) for sig in txn.signatures]
+        ring = keyring_for(db, records)
+        sig_problems = [verify_signature(r, payload, txn.tx_hash, ring) for r in records]
 
     with frame(actor, "Buchung"):
         with ui.row().classes("items-center gap-3"):

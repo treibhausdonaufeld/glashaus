@@ -42,6 +42,20 @@ class Settings(BaseSettings):
 
     unit: str = "THC"
 
+    # Extra origins allowed for passkeys besides base_url (comma separated in the env as JSON).
+    extra_origins: list[str] = []
+
+    # Members can dispute a transaction that touched their account for this many days.
+    dispute_days: int = Field(default=14, ge=1)
+    # Debits waiting for a member's confirmation expire after this many days.
+    confirmation_days: int = Field(default=14, ge=1)
+
+    # Checkpoints: an Apprise URL (e.g. matrixs://user:token@matrix.example.org/#kassa) where
+    # the signed chain head is posted once a day. Empty = only stored and shown in Glashaus.
+    checkpoint_apprise_url: str = ""
+    # Hour (local server time) for the daily jobs: checkpoint, automatic levy, expiry.
+    daily_job_hour: int = Field(default=3, ge=0, le=23)
+
     @property
     def oidc_enabled(self) -> bool:
         return bool(self.oidc_issuer and self.oidc_client_id)

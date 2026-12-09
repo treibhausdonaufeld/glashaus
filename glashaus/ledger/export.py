@@ -1,19 +1,35 @@
 """Full, signed export of the ledger and the in-app chain check."""
 
-import base64
 import json
 from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from glashaus.ledger.service import iso_z, signature_record
-from glashaus.models import Account, ChainHead, Txn, UserKey
+from glashaus.ledger.service import (
+    iso_z,
+    service_key_dict,
+    signature_record,
+    user_key_dict,
+    webauthn_settings,
+)
+from glashaus.models import Account, ChainHead, Checkpoint, ServiceKey, Txn, UserKey
 from glashaus.verify import EXPORT_FORMAT, VerifyReport, verify_export
+
+
+def checkpoint_dict(checkpoint: Checkpoint) -> dict:
+    return {
+        "seq": checkpoint.seq,
+        "entry_hash": checkpoint.entry_hash,
+        "created_at": checkpoint.created_at,
+        "key_id": checkpoint.key_id,
+        "signature": checkpoint.signature,
+    }
 
 
 def build_export(session: Session, unit: str = "THC") -> dict:
     """Everything needed to verify the ledger independently. Contains no logins or emails."""
+    rp_id, origins = webauthn_settings()
     accounts = [
         {
             "id": account.id,
@@ -22,17 +38,6 @@ def build_export(session: Session, unit: str = "THC") -> dict:
             "display_name": account.display_name,
         }
         for account in session.scalars(select(Account).order_by(Account.created_at))
-    ]
-    keys = [
-        {
-            "id": key.id,
-            "account_id": key.account_id,
-            "method": key.method,
-            "public_key": base64.b64encode(key.public_key).decode(),
-            "created_at": iso_z(key.created_at),
-            "revoked_at": iso_z(key.revoked_at) if key.revoked_at else None,
-        }
-        for key in session.scalars(select(UserKey).order_by(UserKey.created_at))
     ]
     entries = [
         {
@@ -50,8 +55,18 @@ def build_export(session: Session, unit: str = "THC") -> dict:
         "format": EXPORT_FORMAT,
         "unit": unit,
         "generated_at": iso_z(datetime.now(UTC)),
+        "webauthn": {"rp_id": rp_id, "origins": origins},
         "accounts": accounts,
-        "keys": keys,
+        "keys": [
+            user_key_dict(k) for k in session.scalars(select(UserKey).order_by(UserKey.created_at))
+        ],
+        "service_keys": [
+            service_key_dict(k)
+            for k in session.scalars(select(ServiceKey).order_by(ServiceKey.created_at))
+        ],
+        "checkpoints": [
+            checkpoint_dict(c) for c in session.scalars(select(Checkpoint).order_by(Checkpoint.seq))
+        ],
         "entries": entries,
         "head": {"seq": head.seq, "entry_hash": head.entry_hash} if head else None,
     }

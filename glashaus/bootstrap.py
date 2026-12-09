@@ -8,6 +8,7 @@ from alembic.config import Config
 from glashaus.accounts import seed_defaults
 from glashaus.config import Settings
 from glashaus.db import get_engine, init_engine, session_scope
+from glashaus.keys import ensure_system_key, load_master_key
 
 MIGRATIONS = Path(__file__).parent / "migrations"
 
@@ -26,3 +27,6 @@ def bootstrap(settings: Settings) -> None:
     migrate(settings.database_url)
     with session_scope() as session:
         seed_defaults(session, settings)
+        if settings.master_key:
+            # Glashaus' own signing key (levies, checkpoints, imports).
+            ensure_system_key(session, load_master_key(settings.master_key))
