@@ -202,3 +202,71 @@ def test_bearer_token_with_wrong_key_is_rejected(app, authentik):
     )
     client = TestClient(app)
     assert client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+
+def test_split_confirm_and_dispute_api(app):
+    anna, anna_id = client_for(app, "anna")
+    ben, ben_id = client_for(app, "ben")
+    carl, carl_id = client_for(app, "carl")
+    assert ben.patch("/api/v1/me", json={"debit_confirm_above_cents": 500}).status_code == 200
+
+    body = {
+        "participants": [{"account": a} for a in (anna_id, ben_id, carl_id)],
+        "total_cents": 3000,
+        "reason": "Pizza",
+        "category": "meal",
+    }
+    r = anna.post("/api/v1/splits", json=body, headers={"Idempotency-Key": "split-0001"})
+    assert r.status_code == 201, r.text
+    data = r.json()
+    assert len(data["booked"]) == 1 and len(data["pending"]) == 1
+
+    waiting = ben.get("/api/v1/pending").json()["awaiting_me"]
+    assert len(waiting) == 1
+    assert carl.post(f"/api/v1/pending/{waiting[0]['id']}/confirm").status_code == 422
+    r = ben.post(f"/api/v1/pending/{waiting[0]['id']}/confirm")
+    assert r.status_code == 200, r.text
+    assert ben.get("/api/v1/me/balance").json()["balance_cents"] == -1000
+
+    carl_txn = data["booked"][0]["id"]
+    r = carl.post(f"/api/v1/transactions/{carl_txn}/disputes", json={"reason": "nicht dabei"})
+    assert r.status_code == 201, r.text
+    dispute_id = r.json()["id"]
+    assert carl.post(f"/api/v1/disputes/{dispute_id}/reject", json={"note": "x"}).status_code == 403
+    r = anna.post(f"/api/v1/disputes/{dispute_id}/accept", json={})
+    assert r.json()["status"] == "accepted"
+    assert carl.get("/api/v1/me/balance").json()["balance_cents"] == 0
+
+
+def test_house_payout_levy_and_checkpoint_api(app):
+    member, member_id = client_for(app, "anna")
+    admin, _ = client_for(app, "kassa", admin=True)
+    payout = {"worker": member_id, "amount_cents": 2500, "reason": "Müllraum geputzt"}
+    assert (
+        member.post(
+            "/api/v1/house/payouts", json=payout, headers={"Idempotency-Key": "payout-01"}
+        ).status_code
+        == 403
+    )
+    r = admin.post("/api/v1/house/payouts", json=payout, headers={"Idempotency-Key": "payout-01"})
+    assert r.status_code == 201, r.text
+    house = member.get("/api/v1/house").json()
+    assert house["balance_cents"] == -2500
+
+    plan = admin.post(
+        "/api/v1/levies",
+        json={"total_cents": 2500, "dry_run": True},
+        headers={"Idempotency-Key": "levy-0001"},
+    ).json()
+    assert plan["members"] == 2 and plan["share_cents"] == 1250 and "transaction" not in plan
+    r = admin.post(
+        "/api/v1/levies", json={"total_cents": 2500}, headers={"Idempotency-Key": "levy-0001"}
+    )
+    assert r.json()["transaction"]["kind"] == "levy"
+    assert member.get("/api/v1/house").json()["balance_cents"] == 0
+
+    r = admin.post("/api/v1/checkpoints")
+    assert r.status_code == 201
+    assert admin.post("/api/v1/checkpoints").status_code == 409
+    assert len(member.get("/api/v1/checkpoints").json()) == 1
+    assert member.get("/api/v1/chain/status").json()["ok"]

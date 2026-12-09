@@ -2,7 +2,7 @@
 
 Authentication: the browser session cookie, or ``Authorization: Bearer <Authentik JWT>``.
 Writes need an ``Idempotency-Key`` header, so a retried request books only once.
-Service clients for bubble and meldesystem (signed requests, scopes) come in phase 3.
+Service clients for bubble and meldesystem (signed requests, scopes) come next.
 """
 
 from collections.abc import Iterator
@@ -16,18 +16,22 @@ from sqlalchemy.orm import Session
 
 from glashaus import accounts as account_service
 from glashaus.auth import claims_from_bearer, login_from_claims
+from glashaus.checkpoints import create_checkpoint, list_checkpoints, publish
 from glashaus.config import get_settings
 from glashaus.db import session_scope
 from glashaus.keys import load_master_key
-from glashaus.ledger import flows
+from glashaus.ledger import disputes as dispute_service
+from glashaus.ledger import flows, house, pending
 from glashaus.ledger.export import build_export, check_database
-from glashaus.ledger.service import LedgerError, balance_cents
-from glashaus.models import Account, AccountType, Txn, TxnKind
+from glashaus.ledger.service import LedgerError, ServerKeySigner, balance_cents
+from glashaus.models import Account, AccountType, Dispute, PreparedTxn, Txn, TxnKind
 from glashaus.queries import (
     account_dict,
     account_type_dict,
     accounts_with_balances,
+    dispute_dict,
     list_transactions,
+    prepared_dict,
     reversed_ids,
     txn_dict,
 )
@@ -337,3 +341,346 @@ def update_account(account_id: str, body: AccountPatch, _admin: AdminActor, db: 
         account_service.set_frozen(db, account, body.frozen)
     db.flush()
     return account_dict(account, balance_cents(db, account.id), private=True)
+
+
+class AccountSettingsPatch(BaseModel):
+    levy_threshold_cents: int | None = None
+    levy_target_cents: int | None = Field(default=None, ge=0)
+
+
+@router.patch("/accounts/{account_id}/levy")
+def update_levy_settings(
+    account_id: str, body: AccountSettingsPatch, _admin: AdminActor, db: Db
+) -> dict:
+    """Automatic levy for a levy target: below the threshold, collect up to the target."""
+    account = _account_or_404(db, account_id)
+    if not account.type.levy_target:
+        raise HTTPException(422, "This account type has no levy.")
+    for name in body.model_fields_set:
+        setattr(account, name, getattr(body, name))
+    db.flush()
+    return account_dict(account, balance_cents(db, account.id), private=True)
+
+
+class MySettingsPatch(BaseModel):
+    # Debits by others above this amount wait for confirmation; null = never.
+    debit_confirm_above_cents: int | None = Field(default=None, ge=0)
+
+
+@router.patch("/me")
+def update_me(body: MySettingsPatch, actor: CurrentActor, db: Db) -> dict:
+    if "debit_confirm_above_cents" in body.model_fields_set:
+        actor.account.debit_confirm_above_cents = body.debit_confirm_above_cents
+    db.flush()
+    return account_dict(actor.account, balance_cents(db, actor.account.id), private=True)
+
+
+# --- splits and confirmations --------------------------------------------------------------
+
+
+class ShareIn(BaseModel):
+    account: str
+    amount_cents: int | None = Field(default=None, ge=0)
+
+
+class SplitIn(BaseModel):
+    """Either ``total_cents`` split equally, or an explicit ``amount_cents`` per participant.
+
+    List the payer among the participants to keep their own share out of the charge.
+    """
+
+    participants: list[ShareIn] = Field(min_length=1, max_length=200)
+    total_cents: int | None = Field(default=None, gt=0)
+    reason: str = Field(min_length=1, max_length=500)
+    category: str = "meal"
+    source_ref: str | None = Field(default=None, max_length=150)
+
+
+def _shares(db: Session, body: SplitIn) -> list[tuple[Account, int]]:
+    accounts = [_account_or_404(db, p.account) for p in body.participants]
+    explicit = [p.amount_cents for p in body.participants]
+    if body.total_cents is not None:
+        if any(a is not None for a in explicit):
+            raise HTTPException(422, "Give either total_cents or per-participant amounts.")
+        return list(zip(accounts, flows.equal_shares(body.total_cents, len(accounts)), strict=True))
+    if any(a is None for a in explicit):
+        raise HTTPException(422, "Every participant needs amount_cents (or give total_cents).")
+    return list(zip(accounts, explicit, strict=True))
+
+
+@router.post("/splits", status_code=201)
+def create_split(
+    body: SplitIn, actor: ConsentedActor, db: Db, idempotency_key: IdempotencyKey
+) -> dict:
+    """Charge each participant their share of what the caller paid."""
+    try:
+        result = flows.split(
+            db,
+            actor=actor.account,
+            payer=actor.account,
+            shares=_shares(db, body),
+            reason=body.reason,
+            category=body.category,
+            idempotency_key=f"api:{actor.account.id}:{idempotency_key}",
+            signer=ServerKeySigner(actor.account, master_key()),
+            confirmation_days=get_settings().confirmation_days,
+            source_ref=body.source_ref,
+            unit=get_settings().unit,
+        )
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return {
+        "group": result.group,
+        "booked": [txn_dict(t) for t in result.booked],
+        "pending": [prepared_dict(p) for p in result.pending],
+    }
+
+
+@router.get("/pending")
+def list_pending(actor: CurrentActor, db: Db) -> dict:
+    """Entries waiting for me, and entries I started that wait for someone else."""
+    return {
+        "awaiting_me": [prepared_dict(p) for p in pending.awaiting(db, actor.account)],
+        "started_by_me": [prepared_dict(p) for p in pending.initiated_open(db, actor.account)],
+    }
+
+
+def _prepared_or_404(db: Session, prepared_id: str) -> PreparedTxn:
+    prepared = db.get(PreparedTxn, prepared_id)
+    if prepared is None:
+        raise HTTPException(404, "No such pending entry.")
+    return prepared
+
+
+class NoteIn(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+
+@router.post("/pending/{prepared_id}/confirm")
+def confirm_pending(prepared_id: str, actor: ConsentedActor, db: Db) -> dict:
+    prepared = _prepared_or_404(db, prepared_id)
+    try:
+        txn = pending.confirm(
+            db, prepared, actor.account, ServerKeySigner(actor.account, master_key())
+        )
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return txn_dict(txn)
+
+
+@router.post("/pending/{prepared_id}/reject")
+def reject_pending(prepared_id: str, body: NoteIn, actor: CurrentActor, db: Db) -> dict:
+    prepared = _prepared_or_404(db, prepared_id)
+    try:
+        pending.reject(db, prepared, actor.account, body.note)
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return prepared_dict(prepared)
+
+
+@router.post("/pending/{prepared_id}/cancel")
+def cancel_pending(prepared_id: str, body: NoteIn, actor: CurrentActor, db: Db) -> dict:
+    prepared = _prepared_or_404(db, prepared_id)
+    try:
+        pending.cancel(db, prepared, actor.account, actor.is_admin, body.note)
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return prepared_dict(prepared)
+
+
+# --- disputes ------------------------------------------------------------------------------
+
+
+class DisputeIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@router.post("/transactions/{txn_id}/disputes", status_code=201)
+def create_dispute(txn_id: str, body: DisputeIn, actor: ConsentedActor, db: Db) -> dict:
+    txn = _txn_or_404(db, txn_id)
+    try:
+        dispute = dispute_service.open_dispute(
+            db,
+            txn=txn,
+            actor=actor.account,
+            reason=body.reason,
+            dispute_days=get_settings().dispute_days,
+        )
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return dispute_dict(dispute)
+
+
+@router.get("/disputes")
+def list_disputes(
+    _actor: CurrentActor, db: Db, status: str | None = None, txn: str | None = None
+) -> list[dict]:
+    query = db.query(Dispute)
+    if status:
+        query = query.filter(Dispute.status == status)
+    if txn:
+        query = query.filter(Dispute.txn_id == txn)
+    return [dispute_dict(d) for d in query.order_by(Dispute.created_at.desc()).limit(500)]
+
+
+def _dispute_or_404(db: Session, dispute_id: str) -> Dispute:
+    dispute = db.get(Dispute, dispute_id)
+    if dispute is None:
+        raise HTTPException(404, "No such dispute.")
+    return dispute
+
+
+@router.post("/disputes/{dispute_id}/accept")
+def accept_dispute(dispute_id: str, body: NoteIn, actor: ConsentedActor, db: Db) -> dict:
+    """Initiator or Kassa-Team: agree, and reverse the transaction."""
+    dispute = _dispute_or_404(db, dispute_id)
+    try:
+        dispute_service.accept_dispute(
+            db,
+            dispute,
+            actor=actor.account,
+            is_admin=actor.is_admin,
+            signer=ServerKeySigner(actor.account, master_key()),
+            note=body.note,
+        )
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return dispute_dict(dispute)
+
+
+@router.post("/disputes/{dispute_id}/reject")
+def reject_dispute(dispute_id: str, body: NoteIn, actor: AdminActor, db: Db) -> dict:
+    dispute = _dispute_or_404(db, dispute_id)
+    try:
+        dispute_service.reject_dispute(
+            db, dispute, actor=actor.account, is_admin=True, note=body.note
+        )
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return dispute_dict(dispute)
+
+
+@router.post("/disputes/{dispute_id}/withdraw")
+def withdraw_dispute(dispute_id: str, actor: CurrentActor, db: Db) -> dict:
+    dispute = _dispute_or_404(db, dispute_id)
+    try:
+        dispute_service.withdraw_dispute(db, dispute, actor=actor.account)
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return dispute_dict(dispute)
+
+
+# --- house bank ----------------------------------------------------------------------------
+
+
+def _house_bank(db: Session) -> Account:
+    bank = account_service.house_bank(db)
+    if bank is None:
+        raise HTTPException(404, "No house bank.")
+    return bank
+
+
+@router.get("/house")
+def house_status(_actor: CurrentActor, db: Db) -> dict:
+    bank = _house_bank(db)
+    data = account_dict(bank, balance_cents(db, bank.id))
+    data["members_paying_levy"] = len(house.levy_members(db))
+    return data
+
+
+class PayoutIn(BaseModel):
+    worker: str
+    amount_cents: int = Field(gt=0)
+    reason: str = Field(min_length=1, max_length=500)
+    category: Literal["cleaning", "repair", "other"] = "cleaning"
+    source_ref: str | None = Field(default=None, max_length=150)
+
+
+@router.post("/house/payouts", status_code=201)
+def create_payout(
+    body: PayoutIn, actor: AdminActor, db: Db, idempotency_key: IdempotencyKey
+) -> dict:
+    """Kassa-Team pays a member from the house bank. The amount comes from outside."""
+    try:
+        txn = house.house_payout(
+            db,
+            actor=actor.account,
+            signer=ServerKeySigner(actor.account, master_key()),
+            bank=_house_bank(db),
+            worker=_account_or_404(db, body.worker),
+            amount_cents=body.amount_cents,
+            reason=body.reason,
+            category=body.category,
+            source_ref=body.source_ref,
+            idempotency_key=f"api:{actor.account.id}:{idempotency_key}",
+        )
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return txn_dict(txn)
+
+
+class LevyIn(BaseModel):
+    # Total to collect; default: up to the account's levy target.
+    total_cents: int | None = Field(default=None, gt=0)
+    reason: str = Field(default="Umlage", min_length=1, max_length=500)
+    account: str | None = None  # default: the house bank
+    dry_run: bool = False
+
+
+@router.post("/levies")
+def create_levy(body: LevyIn, actor: AdminActor, db: Db, idempotency_key: IdempotencyKey) -> dict:
+    """Collect the same share from every active member. ``dry_run`` only shows the plan."""
+    target = _account_or_404(db, body.account) if body.account else _house_bank(db)
+    try:
+        plan = house.plan_levy(db, target, body.total_cents)
+        result = {
+            "account": target.id,
+            "balance_cents": plan.balance_cents,
+            "members": len(plan.members),
+            "share_cents": plan.share_cents,
+            "total_cents": plan.total_cents,
+            "balance_after_cents": plan.balance_after_cents,
+        }
+        if not body.dry_run:
+            txn = house.run_levy(
+                db,
+                plan,
+                initiator=actor.account,
+                signer=ServerKeySigner(actor.account, master_key()),
+                idempotency_key=f"api:{actor.account.id}:{idempotency_key}",
+                reason=body.reason,
+            )
+            result["transaction"] = txn_dict(txn)
+    except LedgerError as exc:
+        raise _ledger_error(exc) from exc
+    return result
+
+
+# --- checkpoints ---------------------------------------------------------------------------
+
+
+@router.get("/checkpoints")
+def checkpoints(_actor: CurrentActor, db: Db) -> list[dict]:
+    from glashaus.ledger.export import checkpoint_dict
+
+    return [
+        checkpoint_dict(c)
+        | {
+            "published_at": c.published_at.isoformat() if c.published_at else None,
+            "publish_error": c.publish_error,
+        }
+        for c in list_checkpoints(db)
+    ]
+
+
+@router.post("/checkpoints", status_code=201)
+def make_checkpoint(_admin: AdminActor, db: Db) -> dict:
+    """Sign the chain head now (normally done daily) and publish it if configured."""
+    from glashaus.ledger.export import checkpoint_dict
+
+    checkpoint = create_checkpoint(db, master_key())
+    if checkpoint is None:
+        raise HTTPException(409, "Nothing new since the last checkpoint.")
+    settings = get_settings()
+    publish(checkpoint, settings.checkpoint_apprise_url, settings.base_url)
+    return checkpoint_dict(checkpoint)

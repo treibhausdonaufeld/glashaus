@@ -61,13 +61,52 @@ def account_dict(account: Account, balance: int | None = None, private: bool = F
     }
     if balance is not None:
         data["balance_cents"] = balance
+    if account.type.levy_target:
+        data["levy_threshold_cents"] = account.levy_threshold_cents
+        data["levy_target_cents"] = account.levy_target_cents
     if private:
         data.update(
             user_uid=account.user_uid,
             provisioned_by=account.provisioned_by,
             email=account.email,
+            debit_confirm_above_cents=account.debit_confirm_above_cents,
+            passkey_only=account.passkey_only,
         )
     return data
+
+
+def prepared_dict(prepared) -> dict:
+    import json
+
+    payload = json.loads(prepared.payload_json)
+    return {
+        "id": prepared.id,
+        "status": prepared.status,
+        "group": prepared.group_id,
+        "awaiting_account": prepared.awaiting_account_id,
+        "initiator": prepared.initiator_id,
+        "created_at": prepared.created_at.isoformat() if prepared.created_at else None,
+        "expires_at": prepared.expires_at.isoformat() if prepared.expires_at else None,
+        "tx_hash": prepared.tx_hash,
+        "committed_txn": prepared.committed_txn_id,
+        "note": prepared.note,
+        "payload": payload,
+    }
+
+
+def dispute_dict(dispute) -> dict:
+    return {
+        "id": dispute.id,
+        "txn": dispute.txn_id,
+        "opened_by": dispute.opened_by_id,
+        "reason": dispute.reason,
+        "status": dispute.status,
+        "created_at": dispute.created_at.isoformat() if dispute.created_at else None,
+        "resolved_at": dispute.resolved_at.isoformat() if dispute.resolved_at else None,
+        "resolved_by": dispute.resolved_by_id,
+        "resolution_note": dispute.resolution_note,
+        "reversal_txn": dispute.reversal_txn_id,
+    }
 
 
 def account_type_dict(account_type: AccountType) -> dict:
