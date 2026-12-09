@@ -684,3 +684,53 @@ def make_checkpoint(_admin: AdminActor, db: Db) -> dict:
     settings = get_settings()
     publish(checkpoint, settings.checkpoint_apprise_url, settings.base_url)
     return checkpoint_dict(checkpoint)
+
+
+# --- service keys --------------------------------------------------------------------------
+
+
+class ServiceKeyIn(BaseModel):
+    service: str = Field(min_length=2, max_length=40)
+    public_key: str = Field(description="base64 raw Ed25519 public key (32 bytes)")
+    scopes: str = Field(description="space separated: transfer split booking_payment house_payout")
+
+
+@router.get("/service-keys")
+def service_keys(_actor: CurrentActor, db: Db) -> list[dict]:
+    from glashaus.ledger.service import service_key_dict
+    from glashaus.models import ServiceKey
+
+    return [service_key_dict(k) for k in db.query(ServiceKey).order_by(ServiceKey.created_at)]
+
+
+@router.post("/service-keys", status_code=201)
+def register_service_key(body: ServiceKeyIn, _admin: AdminActor, db: Db) -> dict:
+    """Kassa-Team registers the public key of a connected system."""
+    from glashaus.keys import SigningKeyError
+    from glashaus.keys import register_service_key as register
+    from glashaus.ledger.service import service_key_dict
+
+    try:
+        key = register(db, service=body.service, public_key_b64=body.public_key, scopes=body.scopes)
+    except SigningKeyError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return service_key_dict(key)
+
+
+@router.post("/service-keys/{key_id}/revoke")
+def revoke_service_key(key_id: str, _admin: AdminActor, db: Db) -> dict:
+    from datetime import UTC, datetime
+
+    from glashaus.keys import SYSTEM_SERVICE
+    from glashaus.ledger.service import service_key_dict
+    from glashaus.models import ServiceKey
+
+    key = db.get(ServiceKey, key_id)
+    if key is None:
+        raise HTTPException(404, "No such key.")
+    if key.service == SYSTEM_SERVICE:
+        raise HTTPException(422, "The Glashaus key is rotated, not revoked here.")
+    if key.revoked_at is None:
+        key.revoked_at = datetime.now(UTC)
+    db.flush()
+    return service_key_dict(key)

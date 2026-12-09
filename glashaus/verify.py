@@ -158,6 +158,8 @@ def verify_signature(record: dict, payload: dict, tx_hash_hex: str, ring: KeyRin
             return "service key does not belong to the signer"
         if _revoked_before(key, payload):
             return f"service key {key['id']} was revoked before this transaction"
+        if payload.get("kind") not in str(key.get("scopes", "")).split():
+            return f"service key {key['id']} may not sign '{payload.get('kind')}' transactions"
         try:
             _verify_raw(
                 _load_public(key), base64.b64decode(record["sig"]), bytes.fromhex(tx_hash_hex)

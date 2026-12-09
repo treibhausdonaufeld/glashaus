@@ -10,7 +10,7 @@ from glashaus.config import get_settings
 def serve() -> None:
     from nicegui import app, ui
 
-    from glashaus import api, auth
+    from glashaus import api, auth, service_api
     from glashaus.bootstrap import bootstrap
     from glashaus.keys import load_master_key
 
@@ -37,6 +37,7 @@ def serve() -> None:
     bootstrap(settings)
     app.include_router(auth.router)
     app.include_router(api.router)
+    app.include_router(service_api.router)
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> dict:

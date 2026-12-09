@@ -99,6 +99,8 @@ def sign_with_server_key(key: UserKey, master_key: bytes, message: bytes) -> str
 # --- Service keys -------------------------------------------------------------------------
 
 SYSTEM_SERVICE = "glashaus"
+# Transaction kinds a connected system may sign (its key's scopes are a subset).
+SERVICE_SCOPES = ("transfer", "split", "booking_payment", "house_payout")
 
 
 def active_service_keys(session: Session, service: str) -> list[ServiceKey]:
@@ -149,7 +151,11 @@ def register_service_key(
         Ed25519PublicKey.from_public_bytes(raw)
     except ValueError as exc:
         raise SigningKeyError("The public key must be a base64 raw Ed25519 key.") from exc
-    key = ServiceKey(service=service, public_key=raw, scopes=" ".join(scopes.split()))
+    scope_list = scopes.split()
+    unknown = sorted(set(scope_list) - set(SERVICE_SCOPES))
+    if not scope_list or unknown:
+        raise SigningKeyError(f"Scopes must be some of {', '.join(SERVICE_SCOPES)}.")
+    key = ServiceKey(service=service, public_key=raw, scopes=" ".join(sorted(set(scope_list))))
     session.add(key)
     session.flush()
     return key

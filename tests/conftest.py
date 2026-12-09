@@ -1,6 +1,9 @@
 import pytest
+from fastapi import FastAPI, Request
+from starlette.middleware.sessions import SessionMiddleware
 
-from glashaus.accounts import MEMBER_TYPE, house_bank, provision_user
+from glashaus import api, service_api
+from glashaus.accounts import MEMBER_TYPE, house_bank, provision_user, record_consent
 from glashaus.bootstrap import bootstrap
 from glashaus.config import Settings, get_settings
 from glashaus.db import session_scope
@@ -56,6 +59,26 @@ def ben(db):
 @pytest.fixture
 def bank(db):
     return house_bank(db)
+
+
+@pytest.fixture
+def app(settings):
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="test")
+    app.include_router(api.router)
+    app.include_router(service_api.router)
+
+    @app.get("/test-login/{name}")
+    def test_login(name: str, request: Request, admin: bool = False, consent: bool = True):
+        with session_scope() as db:
+            account = provision_user(db, provider="dev", user_uid=name, display_name=name)
+            if consent:
+                record_consent(db, account)
+            request.session["account_id"] = account.id
+            request.session["is_admin"] = admin
+            return {"id": account.id}
+
+    return app
 
 
 __all__ = ["MEMBER_TYPE", "make_member"]

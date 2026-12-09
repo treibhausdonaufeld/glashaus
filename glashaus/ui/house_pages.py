@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from datetime import UTC, datetime
 
 from fastapi import Request
 from nicegui import ui
@@ -13,6 +14,7 @@ from glashaus.categories import CATEGORIES, category_label
 from glashaus.checkpoints import create_checkpoint, list_checkpoints, publish
 from glashaus.config import get_settings
 from glashaus.db import session_scope
+from glashaus.keys import SERVICE_SCOPES, SigningKeyError, register_service_key
 from glashaus.ledger import disputes as dispute_service
 from glashaus.ledger import flows, house, pending
 from glashaus.ledger.service import LedgerError, ServerKeySigner, balance_cents
@@ -22,6 +24,7 @@ from glashaus.models import (
     Dispute,
     DisputeStatus,
     PreparedTxn,
+    ServiceKey,
     Txn,
 )
 from glashaus.ui.common import fmt_date, fmt_thc, frame, guard
@@ -636,6 +639,73 @@ def kassa_page(request: Request):
                 ).classes("text-body2")
 
         disputes_section()
+
+        @ui.refreshable
+        def services_section():
+            with session_scope() as db:
+                keys = [
+                    {
+                        "id": k.id,
+                        "service": k.service,
+                        "scopes": k.scopes,
+                        "created": fmt_date(_iso(k.created_at), with_time=False),
+                        "revoked": k.revoked_at is not None,
+                    }
+                    for k in db.scalars(select(ServiceKey).order_by(ServiceKey.created_at))
+                ]
+            with ui.card().classes("w-full").props("flat bordered"):
+                ui.label("Verbundene Systeme").classes("text-subtitle1")
+                ui.label(
+                    "bubble und das Meldesystem buchen mit eigenem Schlüssel; ihre Buchungen "
+                    "tragen das Abzeichen „über …“. Rechte: transfer, split, booking_payment, "
+                    "house_payout."
+                ).classes("text-caption gh-muted")
+                for key in keys:
+                    with ui.row().classes("items-center gap-3"):
+                        ui.label(key["service"]).classes("text-weight-medium")
+                        ui.label(key["scopes"]).classes("gh-mono")
+                        ui.label(f"seit {key['created']}").classes("text-caption gh-muted")
+                        if key["revoked"]:
+                            ui.badge("widerrufen", color="grey-7")
+                        elif key["service"] != "glashaus":
+
+                            def revoke(key_id=key["id"]):
+                                with session_scope() as db:
+                                    db.get(ServiceKey, key_id).revoked_at = datetime.now(UTC)
+                                services_section.refresh()
+
+                            ui.button("Widerrufen", on_click=revoke).props(
+                                "flat dense color=negative"
+                            )
+                with ui.row().classes("items-end gap-2 w-full"):
+                    name = ui.input("System", placeholder="bubble").props("dense")
+                    public = (
+                        ui.input("Öffentlicher Schlüssel (base64)").props("dense").classes("grow")
+                    )
+                    scopes = (
+                        ui.select(list(SERVICE_SCOPES), multiple=True, label="Rechte", value=[])
+                        .props("dense use-chips")
+                        .classes("min-w-[240px]")
+                    )
+
+                    def add():
+                        with session_scope() as db:
+                            try:
+                                register_service_key(
+                                    db,
+                                    service=name.value or "",
+                                    public_key_b64=(public.value or "").strip(),
+                                    scopes=" ".join(scopes.value or []),
+                                )
+                            except SigningKeyError as exc:
+                                db.rollback()
+                                ui.notify(str(exc), type="negative")
+                                return
+                        services_section.refresh()
+
+                    ui.button("Hinzufügen", icon="add", on_click=add).props("outline")
+
+        services_section()
 
         with ui.card().classes("w-full").props("flat bordered"):
             ui.label("Checkpoint").classes("text-subtitle1")

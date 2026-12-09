@@ -1,35 +1,12 @@
 import time
 
 import pytest
-from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from joserfc import jwt
 from joserfc.jwk import KeySet, RSAKey
-from starlette.middleware.sessions import SessionMiddleware
 
-from glashaus import api, auth
-from glashaus.accounts import provision_user, record_consent
-from glashaus.db import session_scope
+from glashaus import auth
 from glashaus.verify import verify_export
-
-
-@pytest.fixture
-def app(settings):
-    app = FastAPI()
-    app.add_middleware(SessionMiddleware, secret_key="test")
-    app.include_router(api.router)
-
-    @app.get("/test-login/{name}")
-    def test_login(name: str, request: Request, admin: bool = False, consent: bool = True):
-        with session_scope() as db:
-            account = provision_user(db, provider="dev", user_uid=name, display_name=name)
-            if consent:
-                record_consent(db, account)
-            request.session["account_id"] = account.id
-            request.session["is_admin"] = admin
-            return {"id": account.id}
-
-    return app
 
 
 def client_for(app, name, **params) -> tuple[TestClient, str]:
