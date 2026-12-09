@@ -14,7 +14,8 @@ from glashaus.canonical import tx_hash
 from glashaus.categories import CATEGORIES, category_label, kind_label, source_label
 from glashaus.config import get_settings
 from glashaus.db import session_scope
-from glashaus.ledger import flows
+from glashaus.ledger import disputes as dispute_service
+from glashaus.ledger import flows, pending
 from glashaus.ledger.export import check_database
 from glashaus.ledger.service import (
     LedgerError,
@@ -41,6 +42,7 @@ from glashaus.ui.common import (
     txn_rows,
     txn_table,
 )
+from glashaus.ui.house_pages import _dispute_view, checkpoint_rows, dispute_card
 from glashaus.ui.theme import css_var
 from glashaus.verify import verify_signature
 
@@ -236,9 +238,20 @@ def dashboard(request: Request):
         txns = list_transactions(db, account_id=account.id, limit=200)
         reversed_set = reversed_ids(db, [t.id for t in txns])
         recent = [txn_dict(t, reversed_set) for t in txns]
+        waiting = len(pending.awaiting(db, account))
 
     with frame(actor, "Mein Konto"):
         ui.label("Mein Konto").classes("text-h5")
+        if waiting:
+            with ui.card().classes("w-full gh-hint").props("flat bordered"):
+                with ui.row().classes("items-center gap-3"):
+                    ui.icon("pending_actions", size="24px")
+                    ui.label(f"{waiting} Abbuchung(en) warten auf deine Bestätigung.").classes(
+                        "text-subtitle1"
+                    )
+                    ui.button("Ansehen", on_click=lambda: ui.navigate.to("/offen")).props(
+                        "flat no-caps"
+                    )
         with ui.row().classes("w-full gap-4"):
             _stat(
                 "Kontostand",
@@ -565,6 +578,10 @@ def txn_page(request: Request, txn_id: str):
         records = [signature_record(sig) for sig in txn.signatures]
         ring = keyring_for(db, records)
         sig_problems = [verify_signature(r, payload, txn.tx_hash, ring) for r in records]
+        me = db.get(Account, actor.account.id)
+        dispute_problem = dispute_service.why_not_disputable(
+            db, txn, me, get_settings().dispute_days
+        )
 
     with frame(actor, "Buchung"):
         with ui.row().classes("items-center gap-3"):
@@ -627,6 +644,50 @@ def txn_page(request: Request, txn_id: str):
             ]:
                 ui.label(label).classes("text-caption gh-muted mt-2")
                 ui.label(value).classes("gh-mono")
+
+        @ui.refreshable
+        def disputes_section():
+            with session_scope() as db:
+                txn_row = db.scalars(select(Txn).where(Txn.id == txn_id)).one()
+                items = [_dispute_view(db, d) for d in dispute_service.disputes_for(db, txn_row)]
+            if items:
+                ui.label("Einsprüche").classes("text-subtitle1")
+            for item in items:
+                dispute_card(item, actor, lambda: ui.navigate.reload())
+
+        disputes_section()
+
+        if dispute_problem is None:
+            with ui.dialog() as dispute_dialog, ui.card().classes("min-w-[360px]"):
+                ui.label("Einspruch erheben").classes("text-h6")
+                ui.label(
+                    f"{data['initiator']['display_name']} und das Kassa-Team sehen deinen "
+                    "Einspruch. Wird er angenommen, wird die Buchung storniert."
+                ).classes("text-caption gh-muted")
+                dispute_reason = ui.textarea("Warum?").classes("w-full")
+
+                def do_dispute():
+                    with session_scope() as db:
+                        try:
+                            dispute_service.open_dispute(
+                                db,
+                                txn=db.scalars(select(Txn).where(Txn.id == txn_id)).one(),
+                                actor=db.get(Account, actor.account.id),
+                                reason=dispute_reason.value,
+                                dispute_days=get_settings().dispute_days,
+                            )
+                        except LedgerError as exc:
+                            db.rollback()
+                            ui.notify(str(exc), type="negative")
+                            return
+                    ui.navigate.reload()
+
+                with ui.row():
+                    ui.button("Einspruch erheben", on_click=do_dispute)
+                    ui.button("Abbrechen", on_click=dispute_dialog.close).props("flat")
+            ui.button("Einspruch erheben", icon="report", on_click=dispute_dialog.open).props(
+                "outline"
+            )
 
         if actor.is_admin and not data["reversed"] and not data["reverses"]:
             with ui.dialog() as dialog, ui.card().classes("min-w-[360px]"):
@@ -691,6 +752,24 @@ def verify_page(request: Request):
                 ui.label(f"Nr. {seq}: {message}").classes("text-negative")
             ui.label("Aktueller Ketten-Kopf").classes("text-caption gh-muted mt-2")
             ui.label(f"Nr. {report.head_seq} · {report.head_hash}").classes("gh-mono")
+
+        checkpoints = checkpoint_rows()
+        with ui.card().classes("w-full").props("flat bordered"):
+            ui.label("Veröffentlichte Checkpoints").classes("text-subtitle1")
+            ui.label(
+                "Einmal am Tag signiert Glashaus den aktuellen Ketten-Kopf und veröffentlicht "
+                "ihn außerhalb von Glashaus. Ab dann kann niemand – auch kein Admin – ältere "
+                "Buchungen unbemerkt ändern."
+            ).classes("text-caption gh-muted")
+            if not checkpoints:
+                ui.label("Noch keine Checkpoints.").classes("gh-muted")
+            for cp in checkpoints:
+                with ui.row().classes("items-center gap-3 no-wrap"):
+                    ui.label(cp["created"]).classes("text-no-wrap")
+                    ui.label(f"{cp['seq']}:{cp['hash']}").classes("gh-mono")
+                    ui.label(f"veröffentlicht: {cp['published']}").classes(
+                        "text-caption gh-muted text-no-wrap"
+                    )
 
         with ui.card().classes("w-full").props("flat bordered"):
             ui.label("Selbst nachprüfen").classes("text-subtitle1")
@@ -979,4 +1058,33 @@ def settings_page(request: Request):
             ui.label("„Automatisch“ folgt der Einstellung deines Geräts.").classes(
                 "text-caption gh-muted"
             )
+
+        with ui.card().classes("w-full max-w-2xl").props("flat bordered"):
+            ui.label("Abbuchungen durch andere").classes("text-subtitle1")
+            ui.label(
+                "Wenn jemand Kosten mit dir teilt, wird dein Anteil sofort abgebucht; du kannst "
+                f"{get_settings().dispute_days} Tage lang Einspruch erheben. Ab diesem Betrag "
+                "willst du vorher gefragt werden (leer = nie fragen, 0 = immer fragen)."
+            ).classes("text-caption gh-muted")
+            current = actor.account.debit_confirm_above_cents
+            threshold = ui.input(
+                f"Bestätigen ab ({_unit()})",
+                value="" if current is None else f"{current // 100},{current % 100:02d}",
+            )
+
+            def save_threshold():
+                text = (threshold.value or "").strip()
+                try:
+                    cents = None if not text else flows.parse_amount(text)
+                except LedgerError as exc:
+                    ui.notify(str(exc), type="negative")
+                    return
+                if cents is not None and cents < 0:
+                    ui.notify("Bitte einen Betrag ab 0 eingeben.", type="warning")
+                    return
+                with session_scope() as db:
+                    db.get(Account, actor.account.id).debit_confirm_above_cents = cents
+                ui.notify("Gespeichert.", type="positive")
+
+            ui.button("Speichern", on_click=save_threshold).props("outline")
     return None

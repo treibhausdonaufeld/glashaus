@@ -110,6 +110,8 @@ def frame(actor: Actor | None, title: str) -> Iterator[None]:
                 for label, target, icon in [
                     ("Mein Konto", "/", "account_balance_wallet"),
                     ("Senden", "/senden", "send"),
+                    ("Teilen", "/teilen", "call_split"),
+                    ("Offen", "/offen", "pending_actions"),
                     ("Gemeinschaft", "/gemeinschaft", "groups"),
                     ("Prüfen", "/pruefen", "verified"),
                 ]:
@@ -120,7 +122,7 @@ def frame(actor: Actor | None, title: str) -> Iterator[None]:
                     ui.button(
                         "Kassa-Team",
                         icon="admin_panel_settings",
-                        on_click=lambda: ui.navigate.to("/admin"),
+                        on_click=lambda: ui.navigate.to("/kassa"),
                     ).props("flat no-caps")
                 with ui.button(icon="person").props("flat round"):
                     with ui.menu():

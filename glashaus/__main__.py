@@ -44,7 +44,8 @@ def serve() -> None:
 
     from pathlib import Path
 
-    import glashaus.ui.pages  # noqa: F401 - registers the pages
+    import glashaus.ui.house_pages  # noqa: F401 - registers the pages
+    import glashaus.ui.pages  # noqa: F401
 
     app.add_static_files("/static", Path(__file__).parent / "static")
 
