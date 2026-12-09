@@ -1,4 +1,5 @@
-"""Command line: ``glashaus`` (serve), ``glashaus genkey``, ``glashaus verify export.json``."""
+"""Command line: ``glashaus`` (serve), ``glashaus genkey``, ``glashaus verify export.json``,
+``glashaus daily`` (run the daily jobs once: expiry, automatic levy, checkpoint)."""
 
 import logging
 import sys
@@ -47,6 +48,15 @@ def serve() -> None:
 
     app.add_static_files("/static", Path(__file__).parent / "static")
 
+    if settings.jobs_enabled:
+        import asyncio
+
+        from glashaus.jobs import scheduler
+
+        @app.on_startup
+        def start_jobs() -> None:
+            app.state.glashaus_jobs = asyncio.get_running_loop().create_task(scheduler(settings))
+
     app.docs_url, app.redoc_url, app.openapi_url = "/api/docs", "/api/redoc", "/api/openapi.json"
 
     ui.run(
@@ -79,6 +89,14 @@ def main() -> None:
         from glashaus.verify import main as verify_main
 
         sys.exit(verify_main(args[1:]))
+    if args[:1] == ["daily"]:
+        from glashaus.bootstrap import bootstrap
+        from glashaus.jobs import run_daily
+
+        settings = get_settings()
+        bootstrap(settings)
+        print(run_daily(settings))
+        return
     if args and args[0] not in {"serve"}:
         print(__doc__)
         sys.exit(1)

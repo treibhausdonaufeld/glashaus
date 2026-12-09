@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     checkpoint_apprise_url: str = ""
     # Hour (local server time) for the daily jobs: checkpoint, automatic levy, expiry.
     daily_job_hour: int = Field(default=3, ge=0, le=23)
+    # Run the daily jobs inside the web process. Turn off if you run ``glashaus daily`` by cron.
+    jobs_enabled: bool = True
 
     @property
     def oidc_enabled(self) -> bool:
