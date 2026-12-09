@@ -117,7 +117,9 @@ could forge new entries for them.
 
 Once a day (`GLASHAUS_DAILY_JOB_HOUR`, default 3) the web process expires stale pending
 entries, runs the automatic levy for accounts whose balance fell below their threshold (at
-most once a month, set on the Kassa-Team page), and signs and publishes a checkpoint. To run
+most once a month, set on the Kassa-Team page), signs and publishes a checkpoint, and backs up
+the SQLite database to `GLASHAUS_BACKUP_DIR` (default `data/backups`, newest
+`GLASHAUS_BACKUP_KEEP` = 30 copies kept; copy that folder off the host too). To run
 them from cron instead, set `GLASHAUS_JOBS_ENABLED=false` and call `glashaus daily`.
 
 ## API

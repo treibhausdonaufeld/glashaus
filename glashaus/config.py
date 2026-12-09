@@ -11,6 +11,9 @@ class Settings(BaseSettings):
 
     # Storage. SQLite by default; any SQLAlchemy URL works (e.g. postgresql+psycopg://...).
     database_url: str = "sqlite:///data/glashaus.db"
+    # Daily SQLite backups (empty dir disables them). Keeps the newest N copies.
+    backup_dir: str = "data/backups"
+    backup_keep: int = 30
 
     # Base64 (urlsafe) encoded 32-byte key. Encrypts the per-user server signing keys.
     # Generate with: glashaus genkey

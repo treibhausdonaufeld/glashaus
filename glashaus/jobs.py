@@ -1,14 +1,15 @@
 """Background jobs, run inside the single Glashaus process.
 
 Once a day (at ``GLASHAUS_DAILY_JOB_HOUR``, server time): expire stale pending entries,
-run the automatic levy, then sign and publish a checkpoint. Every step is idempotent, so a
-restart or a second run on the same day does no harm.
+run the automatic levy, sign and publish a checkpoint, then back up the database. Every step
+is idempotent, so a restart or a second run on the same day does no harm.
 """
 
 import asyncio
 import logging
 from datetime import date, datetime
 
+from glashaus.backup import backup
 from glashaus.checkpoints import create_checkpoint, publish
 from glashaus.config import Settings
 from glashaus.db import session_scope
@@ -33,6 +34,8 @@ def run_daily(settings: Settings) -> dict:
             summary["published"] = publish(
                 checkpoint, settings.checkpoint_apprise_url, settings.base_url
             )
+    path = backup(settings.database_url, settings.backup_dir, settings.backup_keep)
+    summary["backup"] = str(path) if path else None
     log.info("Daily jobs: %s", summary)
     return summary
 
