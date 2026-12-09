@@ -11,15 +11,7 @@ from nicegui import ui
 
 from glashaus.db import session_scope
 from glashaus.models import Account
-
-# Reference data-viz palette (light mode): slot 1 blue, slot 2 orange.
-SERIES_BLUE = "#257de0"
-SERIES_ORANGE = "#f47230"
-TEXT_PRIMARY = "#191919"
-TEXT_SECONDARY = "#666666"
-GRID = "#e6e6e6"
-
-BRAND = "#2f6f4f"  # greenhouse green for chrome (buttons, header), never for data
+from glashaus.ui import theme
 
 SIGNATURE_BADGES = {
     "server": (
@@ -95,26 +87,24 @@ def guard(request: Request, *, admin: bool = False, need_consent: bool = True):
     return actor, None
 
 
-def _style() -> None:
-    ui.colors(primary=BRAND)
-    ui.add_head_html(
-        "<style>"
-        ".gh-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;"
-        "word-break:break-all}"
-        ".gh-stat .q-card__section{padding:12px 16px}"
-        "</style>"
-    )
+def _set_theme(account_id: str, value: str) -> None:
+    with session_scope() as db:
+        account = db.get(Account, account_id)
+        if account is not None and value in theme.THEMES:
+            account.ui_theme = value
+    # Charts read the theme colors when they are drawn, so redraw the page.
+    ui.navigate.reload()
 
 
 @contextmanager
 def frame(actor: Actor | None, title: str) -> Iterator[None]:
     """Page chrome: header with navigation, then a centered content column."""
-    _style()
+    theme.apply(actor.account.ui_theme if actor is not None else "auto")
     ui.page_title(f"{title} · Glashaus")
     with ui.header().classes("items-center justify-between px-4 py-2"):
         with ui.row().classes("items-center gap-2 no-wrap"):
             ui.icon("eco", size="28px")
-            ui.link("Glashaus", "/").classes("text-h6 text-white no-underline")
+            ui.link("Glashaus", "/").classes("text-h6 no-underline")
         if actor is not None:
             with ui.row().classes("items-center gap-1"):
                 for label, target, icon in [
@@ -124,17 +114,27 @@ def frame(actor: Actor | None, title: str) -> Iterator[None]:
                     ("Prüfen", "/pruefen", "verified"),
                 ]:
                     ui.button(label, icon=icon, on_click=lambda t=target: ui.navigate.to(t)).props(
-                        "flat color=white no-caps"
+                        "flat no-caps"
                     )
                 if actor.is_admin:
                     ui.button(
                         "Kassa-Team",
                         icon="admin_panel_settings",
                         on_click=lambda: ui.navigate.to("/admin"),
-                    ).props("flat color=white no-caps")
-                with ui.button(icon="person").props("flat round color=white"):
+                    ).props("flat no-caps")
+                with ui.button(icon="person").props("flat round"):
                     with ui.menu():
                         ui.label(actor.account.display_name).classes("px-4 pt-2 text-weight-medium")
+                        ui.menu_item("Einstellungen", lambda: ui.navigate.to("/einstellungen"))
+                        ui.separator()
+                        ui.label("Erscheinungsbild").classes("px-4 pt-1 text-caption gh-muted")
+                        for value, label in theme.THEMES.items():
+                            check = "✓ " if actor.account.ui_theme == value else "\u2003"
+                            ui.menu_item(
+                                f"{check}{label}",
+                                lambda v=value: _set_theme(actor.account.id, v),
+                            )
+                        ui.separator()
                         ui.menu_item("Abmelden", lambda: ui.navigate.to("/auth/logout"))
     with ui.column().classes("w-full max-w-6xl mx-auto p-4 gap-4"):
         yield
@@ -211,9 +211,7 @@ def txn_table(rows: list[dict], *, signed_amounts: bool, page_size: int = 15) ->
         .classes("w-full cursor-pointer")
         .props("flat bordered wrap-cells")
     )
-    amount_class = (
-        "props.row.amount < 0 ? 'text-negative' : 'text-positive'" if signed_amounts else "''"
-    )
+    amount_class = "props.row.amount < 0 ? 'gh-neg' : 'gh-pos'" if signed_amounts else "''"
     table.add_slot(
         "body-cell-amount",
         f"""<q-td :props="props" class="text-no-wrap">

@@ -41,7 +41,11 @@ def serve() -> None:
     def healthz() -> dict:
         return {"ok": True}
 
+    from pathlib import Path
+
     import glashaus.ui.pages  # noqa: F401 - registers the pages
+
+    app.add_static_files("/static", Path(__file__).parent / "static")
 
     app.docs_url, app.redoc_url, app.openapi_url = "/api/docs", "/api/redoc", "/api/openapi.json"
 

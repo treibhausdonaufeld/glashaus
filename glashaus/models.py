@@ -116,6 +116,8 @@ class Account(Base):
     # When the member agreed that all their transactions are visible to everyone.
     consented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     frozen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # UI preference: "auto" (follow the device), "light" or "dark".
+    ui_theme: Mapped[str] = mapped_column(String(10), default="auto", server_default="auto")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     type: Mapped[AccountType] = relationship(lazy="joined")

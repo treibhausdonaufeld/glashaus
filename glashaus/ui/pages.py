@@ -28,11 +28,6 @@ from glashaus.queries import (
 )
 from glashaus.ui.common import (
     CATEGORY_NAMES,
-    GRID,
-    SERIES_BLUE,
-    SERIES_ORANGE,
-    TEXT_PRIMARY,
-    TEXT_SECONDARY,
     fmt_date,
     fmt_thc,
     frame,
@@ -42,7 +37,14 @@ from glashaus.ui.common import (
     txn_rows,
     txn_table,
 )
+from glashaus.ui.theme import css_var
 from glashaus.verify import verify_signature
+
+GRID = css_var("chart-grid")
+TEXT_SECONDARY = css_var("chart-text")
+TEXT_PRIMARY = css_var("ink")
+SERIES_BLUE = css_var("series-1")
+SERIES_ORANGE = css_var("series-2")
 
 
 def _unit() -> str:
@@ -60,7 +62,7 @@ def login_page(request: Request):
     with frame(None, "Anmelden"), ui.card().classes("mx-auto mt-12 w-full max-w-md items-center"):
         ui.icon("eco", size="64px").classes("text-primary")
         ui.label("Glashaus").classes("text-h4")
-        ui.label("Hier wächst der Treibhauscoin.").classes("text-grey-7")
+        ui.label("Hier wächst der Treibhauscoin.").classes("gh-muted")
         if settings.oidc_enabled:
             ui.button(
                 "Mit Treibhaus-Konto anmelden",
@@ -69,7 +71,7 @@ def login_page(request: Request):
             ).classes("w-full mt-4")
         if settings.dev_login:
             ui.separator().classes("my-2")
-            ui.label("Entwicklungs-Login (nur lokal)").classes("text-caption text-grey-7")
+            ui.label("Entwicklungs-Login (nur lokal)").classes("text-caption gh-muted")
             name = ui.input("Name").classes("w-full")
             admin = ui.checkbox("Kassa-Team")
 
@@ -121,18 +123,18 @@ Schreib darum **nichts Privates** in den Grund einer Buchung.
 
 def _stat(label: str, value: str, caption: str = "", value_class: str = "") -> None:
     with ui.card().classes("gh-stat grow min-w-[180px]").props("flat bordered"):
-        ui.label(label).classes("text-caption text-grey-7")
+        ui.label(label).classes("text-caption gh-muted")
         ui.label(value).classes(f"text-h5 text-weight-medium {value_class}")
         if caption:
-            ui.label(caption).classes("text-caption text-grey-6")
+            ui.label(caption).classes("text-caption gh-muted")
 
 
 def _axis(**extra) -> dict:
     return {
-        "axisLine": {"lineStyle": {"color": GRID}},
+        "axisLine": {"lineStyle": {":color": GRID}},
         "axisTick": {"show": False},
-        "axisLabel": {"color": TEXT_SECONDARY},
-        "splitLine": {"lineStyle": {"color": GRID}},
+        "axisLabel": {":color": TEXT_SECONDARY},
+        "splitLine": {"lineStyle": {":color": GRID}},
         **extra,
     }
 
@@ -151,9 +153,13 @@ def balance_chart(history: list[tuple[str, int]], unit: str) -> None:
                 type="time",
                 splitLine={"show": False},
                 splitNumber=5,
-                axisLabel={"color": TEXT_SECONDARY, "hideOverlap": True, "formatter": "{dd}.{MM}."},
+                axisLabel={
+                    ":color": TEXT_SECONDARY,
+                    "hideOverlap": True,
+                    "formatter": "{dd}.{MM}.",
+                },
             ),
-            "yAxis": _axis(type="value", name=unit, nameTextStyle={"color": TEXT_SECONDARY}),
+            "yAxis": _axis(type="value", name=unit, nameTextStyle={":color": TEXT_SECONDARY}),
             "series": [
                 {
                     "name": "Kontostand",
@@ -162,12 +168,12 @@ def balance_chart(history: list[tuple[str, int]], unit: str) -> None:
                     "data": points,
                     "showSymbol": len(points) < 30,
                     "symbolSize": 8,
-                    "lineStyle": {"width": 2, "color": SERIES_BLUE},
-                    "itemStyle": {"color": SERIES_BLUE},
+                    "lineStyle": {"width": 2, ":color": SERIES_BLUE},
+                    "itemStyle": {":color": SERIES_BLUE},
                     "markLine": {
                         "silent": True,
                         "symbol": "none",
-                        "lineStyle": {"color": TEXT_SECONDARY, "type": "solid", "width": 1},
+                        "lineStyle": {":color": TEXT_SECONDARY, "type": "solid", "width": 1},
                         "label": {"show": False},
                         "data": [{"yAxis": 0}],
                     },
@@ -188,7 +194,7 @@ def category_chart(by_category: dict[str, tuple[int, int]], unit: str) -> None:
             "data": [round(by_category[c][index] / 100, 2) for c in order],
             "barMaxWidth": 14,
             "barGap": "15%",
-            "itemStyle": {"color": color, "borderRadius": [0, 4, 4, 0]},
+            "itemStyle": {":color": color, "borderRadius": [0, 4, 4, 0]},
         }
 
     ui.echart(
@@ -197,7 +203,7 @@ def category_chart(by_category: dict[str, tuple[int, int]], unit: str) -> None:
             "legend": {
                 "top": 0,
                 "left": 0,
-                "textStyle": {"color": TEXT_PRIMARY},
+                "textStyle": {":color": TEXT_PRIMARY},
                 "itemWidth": 12,
                 "itemHeight": 12,
             },
@@ -246,7 +252,7 @@ def dashboard(request: Request):
 
         if not stats.history:
             with ui.card().classes("w-full").props("flat bordered"):
-                ui.label("Noch keine Buchungen.").classes("text-grey-7")
+                ui.label("Noch keine Buchungen.").classes("gh-muted")
                 ui.button("THC senden", icon="send", on_click=lambda: ui.navigate.to("/senden"))
             return
 
@@ -264,7 +270,7 @@ def dashboard(request: Request):
                 sources = ", ".join(
                     f"{source_label(s)}: {n}" for s, n in sorted(stats.by_source.items())
                 )
-                ui.label(f"Quellen – {sources}").classes("text-caption text-grey-7")
+                ui.label(f"Quellen – {sources}").classes("text-caption gh-muted")
             txn_table(txn_rows(recent, perspective=account.id), signed_amounts=True)
 
 
@@ -302,14 +308,14 @@ def send_page(request: Request):
 
     with frame(actor, "Senden"), ui.card().classes("w-full max-w-xl mx-auto"):
         ui.label("THC senden").classes("text-h5")
-        ui.label(f"Dein Kontostand: {fmt_thc(my_balance, unit=unit)}").classes("text-grey-7")
+        ui.label(f"Dein Kontostand: {fmt_thc(my_balance, unit=unit)}").classes("gh-muted")
         kind = ui.toggle(
             {"transfer": "Senden", "exchange": "Tausch € → THC"}, value="transfer"
         ).props("no-caps")
         exchange_hint = ui.label(
             "Tausch: Die andere Person hat dir echte € gegeben (bar oder Überweisung). "
             "Du schickst ihr dafür gleich viele THC."
-        ).classes("text-caption text-grey-8 bg-amber-1 p-2 rounded")
+        ).classes("text-caption gh-muted gh-hint p-2")
         exchange_hint.bind_visibility_from(kind, "value", value="exchange")
 
         from_select = ui.select(options_from, label="Von", value=actor.account.id).classes("w-full")
@@ -356,7 +362,7 @@ def send_page(request: Request):
         with ui.dialog() as dialog, ui.card():
             summary = ui.label()
             ui.label("Buchungen sind für alle sichtbar und können nur storniert werden.").classes(
-                "text-caption text-grey-7"
+                "text-caption gh-muted"
             )
             with ui.row():
                 ui.button("Buchen", icon="check", on_click=book)
@@ -413,19 +419,19 @@ def community_page(request: Request):
     with frame(actor, "Gemeinschaft"):
         ui.label("Gemeinschaft").classes("text-h5")
         ui.label("Alle Buchungen und Kontostände sind für alle Mitglieder sichtbar.").classes(
-            "text-grey-7"
+            "gh-muted"
         )
         with ui.row().classes("w-full gap-4"):
             for account, balance in system_accounts:
                 limit = account.effective_overdraft_cents
                 caption = f"Limit {fmt_thc(limit, unit=unit)}" if limit is not None else ""
                 with ui.card().classes("gh-stat grow min-w-[200px]").props("flat bordered"):
-                    ui.label(account.display_name).classes("text-caption text-grey-7")
+                    ui.label(account.display_name).classes("text-caption gh-muted")
                     ui.label(fmt_thc(balance, unit=unit)).classes(
                         "text-h5 text-weight-medium" + (" text-negative" if balance < 0 else "")
                     )
                     if caption:
-                        ui.label(caption).classes("text-caption text-grey-6")
+                        ui.label(caption).classes("text-caption gh-muted")
 
         with ui.tabs().classes("w-full") as tabs:
             feed_tab = ui.tab("Alle Buchungen")
@@ -467,7 +473,7 @@ def community_page(request: Request):
                         reversed_set = reversed_ids(db, [t.id for t in txns])
                         data = [txn_dict(t, reversed_set) for t in txns]
                     if not data:
-                        ui.label("Keine Buchungen.").classes("text-grey-7")
+                        ui.label("Keine Buchungen.").classes("gh-muted")
                         return
                     perspective = filters["account"]
                     txn_table(
@@ -595,7 +601,7 @@ def txn_page(request: Request, txn_id: str):
                     ("Eingetragen von", data["initiator"]["display_name"]),
                     ("Nr. in der Kette", str(data["seq"])),
                 ]:
-                    ui.label(label).classes("text-grey-7")
+                    ui.label(label).classes("gh-muted")
                     ui.label(value)
             if data["reverses"]:
                 ui.link("→ Ursprüngliche Buchung", f"/tx/{data['reverses']}")
@@ -617,7 +623,7 @@ def txn_page(request: Request, txn_id: str):
                     else:
                         ui.icon("error", color="negative")
                         ui.label(f"Signatur ungültig: {problem}")
-                ui.label(chip["tip"]).classes("text-caption text-grey-7")
+                ui.label(chip["tip"]).classes("text-caption gh-muted")
             with ui.row().classes("items-center gap-2"):
                 ui.icon(
                     "check_circle" if hash_ok else "error",
@@ -628,7 +634,7 @@ def txn_page(request: Request, txn_id: str):
                 ("Buchungs-Hash", data["tx_hash"]),
                 ("Ketten-Hash", data["entry_hash"]),
             ]:
-                ui.label(label).classes("text-caption text-grey-7 mt-2")
+                ui.label(label).classes("text-caption gh-muted mt-2")
                 ui.label(value).classes("gh-mono")
 
         if actor.is_admin and not data["reversed"] and not data["reverses"]:
@@ -692,7 +698,7 @@ def verify_page(request: Request):
                 ).classes("text-subtitle1")
             for seq, message in report.errors[:50]:
                 ui.label(f"Nr. {seq}: {message}").classes("text-negative")
-            ui.label("Aktueller Ketten-Kopf").classes("text-caption text-grey-7 mt-2")
+            ui.label("Aktueller Ketten-Kopf").classes("text-caption gh-muted mt-2")
             ui.label(f"Nr. {report.head_seq} · {report.head_hash}").classes("gh-mono")
 
         with ui.card().classes("w-full").props("flat bordered"):
@@ -723,7 +729,7 @@ Buchung nachträglich verändert, passt ab dieser Stelle nichts mehr zusammen. M
                 "angemeldete Person die Buchung ausgelöst hat. Nachträgliche Änderungen fallen "
                 "durch die Kette auf. Passkeys (kommen bald) machen Buchungen auch ohne "
                 "Vertrauen in den Server fälschungssicher."
-            ).classes("text-caption text-grey-7")
+            ).classes("text-caption gh-muted")
 
 
 # --- admin -------------------------------------------------------------------------------
@@ -749,7 +755,7 @@ def admin_page(request: Request):
         ui.label(
             f"Zahlungen von Haus- und externen Konten gehen über „Senden“ (Feld „Von“). "
             f"Limits werden als positive Zahl in {unit} eingegeben, leer = Standard des Typs."
-        ).classes("text-grey-7")
+        ).classes("gh-muted")
 
         @ui.refreshable
         def types_section():
@@ -953,3 +959,33 @@ def admin_page(request: Request):
                 ui.navigate.reload()
 
             ui.button("Anlegen", icon="add", on_click=create_type)
+
+
+# --- settings ----------------------------------------------------------------------------
+
+
+@ui.page("/einstellungen")
+def settings_page(request: Request):
+    actor, redirect = guard(request)
+    if redirect:
+        return redirect
+
+    with frame(actor, "Einstellungen"):
+        ui.label("Einstellungen").classes("text-h5")
+        with ui.card().classes("w-full max-w-2xl").props("flat bordered"):
+            ui.label("Erscheinungsbild").classes("text-subtitle1")
+
+            def change_theme(e):
+                with session_scope() as db:
+                    db.get(Account, actor.account.id).ui_theme = e.value
+                ui.navigate.reload()
+
+            ui.toggle(
+                {"auto": "Automatisch", "light": "Hell", "dark": "Dunkel"},
+                value=actor.account.ui_theme,
+                on_change=change_theme,
+            ).props("no-caps")
+            ui.label("„Automatisch“ folgt der Einstellung deines Geräts.").classes(
+                "text-caption gh-muted"
+            )
+    return None
