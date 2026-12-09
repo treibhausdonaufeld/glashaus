@@ -14,7 +14,7 @@ Everything is as transparent as a glass house:
 
 The design and the roadmap are in [docs/DESIGN.md](docs/DESIGN.md).
 
-## What works today (phase 1)
+## What works today
 
 | Area | Status |
 | --- | --- |
@@ -26,9 +26,13 @@ The design and the roadmap are in [docs/DESIGN.md](docs/DESIGN.md).
 | Extensible account types: `human` / `system` / `external`; `house_bank` seeded | ✅ |
 | UI: dashboard with charts, send / exchange €→THC, community feed and balances, transaction detail with live signature check, verify page, Kassa-Team admin | ✅ |
 | REST API `/api/v1` (session cookie or Authentik bearer JWT), docs at `/api/docs` | ✅ |
-| Passkeys, disputes, splits, levy, Matrix checkpoints | phase 2 |
-| bubble integration (service keys, ledger migration) | phase 3 |
-| meldesystem integration (cleaning payouts) | phase 4 |
+| Splits: one signed transaction per participant; members can ask to confirm debits above a threshold first | ✅ |
+| Disputes within 14 days; the initiator or the Kassa-Team accepts (automatic reversal), the Kassa-Team rejects | ✅ |
+| House bank: payouts for house work (rate set outside Glashaus), levy split equally per member, manual with preview or automatic monthly below a threshold | ✅ |
+| Daily signed checkpoints, published via Apprise (e.g. a Matrix room), checked by `glashaus-verify` | ✅ |
+| Service API for bubble and meldesystem: signed requests, scopes, prepare → system signs → commit ([docs/INTEGRATION.md](docs/INTEGRATION.md)) | ✅ |
+| Passkeys and "passkey only" (schema and verifier ready, browser flow open) | next |
+| bubble client and ledger migration; meldesystem KASSE adapter | next |
 
 ## Run it
 
@@ -72,7 +76,9 @@ in the migrations and the chain-head row lock, but not tested yet (phase 5).
 2. Set the redirect URI to `<GLASHAUS_BASE_URL>/auth/callback`.
 3. Use the scopes `openid profile email`. Authentik's default `profile` mapping already
    sends the `groups` claim.
-4. Create the group `glashaus-admins` for the Kassa-Team (or set `GLASHAUS_ADMIN_GROUP`).
+4. Create the group for the Kassa-Team, e.g. `kassa-team`, and set `GLASHAUS_ADMIN_GROUP` to
+   its name (default `glashaus-admins`). Members of this group manage accounts, the house bank
+   and service keys, and decide disputes.
 5. Put the issuer URL, e.g. `https://auth.treibhausdonaufeld.at/application/o/glashaus/`, the
    client ID and the client secret into `.env`.
 
@@ -93,8 +99,23 @@ keys, and checks the chain from the first entry to the head. Add
 `glashaus/verify.py`, `glashaus/canonical.py` and the `cryptography` package.
 
 What a server signature proves: the Glashaus server attests that the logged-in member made
-the transaction. Rewriting history is caught by the chain. Passkeys (phase 2) will let members
-sign on their own device, so that not even the server operator could forge entries for them.
+the transaction. Rewriting history is caught by the chain, and once a checkpoint is published
+outside Glashaus (`GLASHAUS_CHECKPOINT_APPRISE_URL`, e.g. `matrixs://bot:token@matrix.org/#kassa`)
+not even the operator can rewrite anything before it unnoticed:
+
+```bash
+uv run glashaus-verify glashaus-export.json --checkpoint 65:<hash from the Matrix message>
+```
+
+Passkeys (next) will let members sign on their own device, so that not even the server operator
+could forge new entries for them.
+
+## Daily jobs
+
+Once a day (`GLASHAUS_DAILY_JOB_HOUR`, default 3) the web process expires stale pending
+entries, runs the automatic levy for accounts whose balance fell below their threshold (at
+most once a month, set on the Kassa-Team page), and signs and publishes a checkpoint. To run
+them from cron instead, set `GLASHAUS_JOBS_ENABLED=false` and call `glashaus daily`.
 
 ## API
 
@@ -107,6 +128,14 @@ Interactive docs: `/api/docs`. Examples (with a session cookie or `Authorization
 | GET | `/api/v1/accounts?category=&type=&user_uid=` | all accounts with balances |
 | GET | `/api/v1/transactions?account=&category=&source=&kind=&from=&to=` | the transparent feed |
 | POST | `/api/v1/transfers` (header `Idempotency-Key`) | send or exchange |
+| POST | `/api/v1/splits` | split what you paid |
+| GET, POST | `/api/v1/pending`, `/api/v1/pending/{id}/confirm\|reject\|cancel` | confirmations |
+| POST | `/api/v1/transactions/{id}/disputes`; `/api/v1/disputes/{id}/accept\|reject\|withdraw` | disputes |
+| PATCH | `/api/v1/me` | own settings (confirmation threshold) |
+| GET, POST | `/api/v1/house`, `/api/v1/house/payouts`, `/api/v1/levies` (with `dry_run`) | house bank |
+| GET, POST | `/api/v1/checkpoints` | checkpoints |
+| GET, POST | `/api/v1/service-keys`, `/api/v1/service-keys/{id}/revoke` | connected systems |
+| | `/api/v1/service/...` | API for bubble and meldesystem, see [docs/INTEGRATION.md](docs/INTEGRATION.md) |
 | POST | `/api/v1/transactions/{id}/reverse` | reversal (Kassa-Team) |
 | POST | `/api/v1/account-types`, `/api/v1/accounts`; PATCH `/api/v1/accounts/{id}` | admin |
 | GET | `/api/v1/export`, `/api/v1/chain/status` | verification |
@@ -125,12 +154,19 @@ Layout:
 
 ```
 glashaus/
-  models.py          tables: account_type, account, user_key, txn, posting, signature, chain_head
+  models.py          tables: account_type, account, keys, txn, posting, signature, chain_head,
+                     prepared_txn, dispute, checkpoint
   canonical.py       canonical JSON + hashes (stdlib only)
-  keys.py            encrypted per-user Ed25519 server keys
-  ledger/service.py  record_transaction: the only way to write
-  ledger/flows.py    transfer / exchange / reversal with authorization rules
+  keys.py            encrypted Ed25519 server keys, the Glashaus system key, service keys
+  ledger/service.py  build_payload -> sign -> commit: the only way to write
+  ledger/pending.py  prepared transactions waiting for a signature or a confirmation
+  ledger/flows.py    transfer / exchange / split / reversal with authorization rules
+  ledger/house.py    house payouts and the levy
+  ledger/disputes.py disputes
   ledger/export.py   export + in-app chain check
+  checkpoints.py     signed checkpoints, Apprise publishing
+  jobs.py            daily jobs
+  service_api.py     API for connected systems
   verify.py          standalone verifier (CLI: glashaus-verify)
   accounts.py        account types, provisioning, house bank seed
   auth.py            Authentik OIDC, dev login, bearer JWTs

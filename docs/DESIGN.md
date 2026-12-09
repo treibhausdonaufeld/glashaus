@@ -194,7 +194,8 @@ glashaus/
 
 ## 9. Phases
 
-Status: **phase 1 is implemented** (see README). Phases 2–5 are open.
+Status: phase 1 and most of phase 2 are implemented (see README); the service API that phases
+3 and 4 build on is in place. Still open in phase 2: passkeys in the browser.
 
 1. **Core**: models, canonical hashing, chain, server-key signing, OIDC login, send, exchange, dashboard, community feed, export, and the verifier.
 2. **House and trust**: House Bank, levy job, disputes, overdraft limits, passkeys and "passkey only", Matrix checkpoints.
@@ -213,13 +214,20 @@ Status: **phase 1 is implemented** (see README). Phases 2–5 are open.
 - **Leaving members.** The account is frozen. A remaining balance is settled off-platform and then posted as a final transfer or levy adjustment. Nothing is ever deleted.
 - **Clock and ordering.** The order comes from `seq`, not from timestamps.
 
-## 11. Open points to confirm
+## 11. Open points
 
-- Is the levy split **per member** or **per household (Top)**, and are the threshold and target the same for everyone?
-- The cleaning rate (THC per hour), and who confirms a payout: the person themselves, or one Hausmeisterei member.
-- The default overdraft limit (proposal: −100 THC) and the House Bank's limit.
-- Who forms the "Kassa-Team" that resolves disputes.
-- Where the new repo lives: a private repo under your account, or `treibhausdonaufeld/glashaus` (the meldesystem notes say members cannot create repos in that org).
+Decided:
+
+- The levy is always split **per member**: every active (not frozen) human account pays the same share, rounded up to the cent. It is booked even below a member's overdraft limit.
+- The cleaning rate is defined **outside Glashaus** (in the Hausmeister system); Glashaus books the amount it is given, through the service API (`house_payout` scope) or the Kassa-Team page.
+- The repo is `treibhausdonaufeld/glashaus`.
+
+Still open:
+
+- The Kassa-Team's Authentik group name (configure `GLASHAUS_ADMIN_GROUP`).
+- The default overdraft limit (now −100 THC) and the House Bank's limit (now −500 THC), the levy threshold and target (set on the Kassa-Team page).
+- Whether members who never logged in (provisioned by bubble or meldesystem) pay the levy. Today: yes, every active human account does; freeze an account to exclude it.
+- Splits are not stopped by the payer-side overdraft limit of participants (the money was already spent; participants can dispute). Confirm this is wanted.
 
 ## Verification
 
