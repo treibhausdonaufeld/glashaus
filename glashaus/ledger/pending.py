@@ -15,6 +15,8 @@ from sqlalchemy.orm import Session
 from glashaus.canonical import canonical_json, tx_hash
 from glashaus.ledger.service import (
     LedgerError,
+    NeedsPasskey,
+    SignatureDeferred,
     Signer,
     check_accounts,
     commit,
@@ -116,7 +118,11 @@ def confirm(session: Session, prepared: PreparedTxn, actor: Account, signer: Sig
     if prepared.awaiting_account_id != actor.id:
         raise LedgerError("Diese Buchung wartet nicht auf deine Bestätigung.")
     _require_open(prepared)
-    txn = add_signatures(session, prepared, signer.sign(session, prepared.tx_hash))
+    try:
+        records = signer.sign(session, prepared.tx_hash, payload_of(prepared))
+    except SignatureDeferred as deferred:
+        raise NeedsPasskey(prepared.id, deferred.account_id, prepared.tx_hash) from None
+    txn = add_signatures(session, prepared, records)
     prepared.resolved_by_id = actor.id
     return txn
 

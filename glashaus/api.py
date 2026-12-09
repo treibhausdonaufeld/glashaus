@@ -23,7 +23,7 @@ from glashaus.keys import load_master_key
 from glashaus.ledger import disputes as dispute_service
 from glashaus.ledger import flows, house, pending
 from glashaus.ledger.export import build_export, check_database
-from glashaus.ledger.service import LedgerError, ServerKeySigner, balance_cents
+from glashaus.ledger.service import LedgerError, ServerKeySigner, SystemSigner, balance_cents
 from glashaus.models import Account, AccountType, Dispute, PreparedTxn, Txn, TxnKind
 from glashaus.queries import (
     account_dict,
@@ -646,7 +646,8 @@ def create_levy(body: LevyIn, actor: AdminActor, db: Db, idempotency_key: Idempo
                 db,
                 plan,
                 initiator=actor.account,
-                signer=ServerKeySigner(actor.account, master_key()),
+                # Glashaus signs levies: the Kassa-Team member pays a share too.
+                signer=SystemSigner(master_key()),
                 idempotency_key=f"api:{actor.account.id}:{idempotency_key}",
                 reason=body.reason,
             )

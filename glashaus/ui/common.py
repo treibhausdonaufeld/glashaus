@@ -100,6 +100,7 @@ def _set_theme(account_id: str, value: str) -> None:
 def frame(actor: Actor | None, title: str) -> Iterator[None]:
     """Page chrome: header with navigation, then a centered content column."""
     theme.apply(actor.account.ui_theme if actor is not None else "auto")
+    ui.add_head_html('<script src="/static/js/passkey.js"></script>')
     ui.page_title(f"{title} · Glashaus")
     with ui.header().classes("items-center justify-between px-4 py-2"):
         with ui.row().classes("items-center gap-2 no-wrap"):

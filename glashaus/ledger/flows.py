@@ -67,6 +67,7 @@ def transfer(  # noqa: PLR0913
     idempotency_key: str,
     kind: TxnKind = TxnKind.TRANSFER,
     unit: str = "THC",
+    signer: Signer | None = None,
 ) -> Txn:
     if actor.category != AccountCategory.HUMAN:
         raise LedgerError("Nur Menschen können Buchungen auslösen.")
@@ -90,7 +91,7 @@ def transfer(  # noqa: PLR0913
         kind=kind,
         entries=[(from_account, -amount_cents), (to_account, amount_cents)],
         initiator=actor,
-        signer=ServerKeySigner(actor, master_key),
+        signer=signer or ServerKeySigner(actor, master_key),
         idempotency_key=idempotency_key,
         reason=reason,
         category=category,
@@ -106,6 +107,7 @@ def reverse(
     master_key: bytes,
     original: Txn,
     reason: str,
+    signer: Signer | None = None,
 ) -> Txn:
     if not is_admin:
         raise LedgerError("Nur das Kassa-Team kann Buchungen stornieren.")
@@ -113,7 +115,7 @@ def reverse(
         session,
         original,
         initiator=actor,
-        signer=ServerKeySigner(actor, master_key),
+        signer=signer or ServerKeySigner(actor, master_key),
         reason=reason,
     )
 
@@ -201,7 +203,7 @@ def split(  # noqa: PLR0913
             source_system=source_system,
             source_ref=group,
         )
-        signatures = signer.sign(session, tx_hash(payload))
+        signatures = signer.sign(session, tx_hash(payload), payload)
         if needs_confirmation(participant, amount):
             result.pending.append(
                 prepare(

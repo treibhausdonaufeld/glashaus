@@ -19,7 +19,7 @@ The ledger core was ported from bubble's ``bubble.ledger.services``.
 import base64
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from urllib.parse import urlparse
 
@@ -37,6 +37,7 @@ from glashaus.models import (
     Account,
     ChainHead,
     Posting,
+    PreparedStatus,
     ServiceKey,
     Signature,
     SignatureMethod,
@@ -74,7 +75,36 @@ def iso_z(moment: datetime) -> str:
 class Signer(Protocol):
     """Produces signature records over a transaction hash."""
 
-    def sign(self, session: Session, tx_hash_hex: str) -> list[dict]: ...
+    def sign(
+        self, session: Session, tx_hash_hex: str, payload: dict | None = None
+    ) -> list[dict]: ...
+
+
+def debited(payload: dict | None, account_id: str) -> bool:
+    """Whether money leaves this account in the payload (None: assume yes)."""
+    if payload is None:
+        return True
+    return any(p["account"] == account_id and p["amount"] < 0 for p in payload["postings"])
+
+
+class SignatureDeferred(Exception):  # noqa: N818 - control flow, not an error
+    """The signature must come from the member's device (passkey)."""
+
+    def __init__(self, account_id: str, tx_hash_hex: str):
+        super().__init__(account_id, tx_hash_hex)
+        self.account_id = account_id
+        self.tx_hash_hex = tx_hash_hex
+
+
+class NeedsPasskey(Exception):  # noqa: N818 - control flow, not an error
+    """Raised by :func:`record_transaction`: the payload is stored as a prepared transaction
+    and waits for a passkey assertion over ``tx_hash``. The caller must commit the session."""
+
+    def __init__(self, prepared_id: str, account_id: str, tx_hash_hex: str):
+        super().__init__(prepared_id, account_id, tx_hash_hex)
+        self.prepared_id = prepared_id
+        self.account_id = account_id
+        self.tx_hash_hex = tx_hash_hex
 
 
 @dataclass
@@ -84,8 +114,8 @@ class ServerKeySigner:
     account: Account
     master_key: bytes
 
-    def sign(self, session: Session, tx_hash_hex: str) -> list[dict]:
-        if self.account.passkey_only:
+    def sign(self, session: Session, tx_hash_hex: str, payload: dict | None = None) -> list[dict]:
+        if self.account.passkey_only and debited(payload, self.account.id):
             raise LedgerError(f"„{self.account.display_name}“ bestätigt Buchungen nur mit Passkey.")
         key = ensure_server_key(session, self.account, self.master_key)
         sig = sign_with_server_key(key, self.master_key, bytes.fromhex(tx_hash_hex))
@@ -106,7 +136,7 @@ class SystemSigner:
     master_key: bytes
     method: SignatureMethod = SignatureMethod.SERVICE
 
-    def sign(self, session: Session, tx_hash_hex: str) -> list[dict]:
+    def sign(self, session: Session, tx_hash_hex: str, payload: dict | None = None) -> list[dict]:
         key = ensure_system_key(session, self.master_key)
         sig = sign_with_system_key(key, self.master_key, bytes.fromhex(tx_hash_hex))
         return [
@@ -117,6 +147,36 @@ class SystemSigner:
                 "sig": sig,
             }
         ]
+
+
+@dataclass
+class PersonSigner:
+    """A member signing their own action.
+
+    Money leaving the member's own account is signed on their device when they have a passkey
+    (raises :class:`SignatureDeferred`); everything else uses the server key.
+    """
+
+    account: Account
+    master_key: bytes
+
+    def sign(self, session: Session, tx_hash_hex: str, payload: dict | None = None) -> list[dict]:
+        if debited(payload, self.account.id) and has_passkey(session, self.account):
+            raise SignatureDeferred(self.account.id, tx_hash_hex)
+        return ServerKeySigner(self.account, self.master_key).sign(session, tx_hash_hex, payload)
+
+
+def has_passkey(session: Session, account: Account) -> bool:
+    return (
+        session.scalars(
+            select(UserKey.id).where(
+                UserKey.account_id == account.id,
+                UserKey.method == SignatureMethod.PASSKEY,
+                UserKey.revoked_at.is_(None),
+            )
+        ).first()
+        is not None
+    )
 
 
 # --- key ring ----------------------------------------------------------------------------
@@ -185,7 +245,7 @@ def check_signatures(session: Session, payload: dict, records: list[dict]) -> No
             raise LedgerError(f"Ungültige Signatur: {problem}")
         if record["method"] == SignatureMethod.SERVER:
             signer = session.get(Account, record["signer"])
-            if signer is not None and signer.passkey_only:
+            if signer is not None and signer.passkey_only and debited(payload, signer.id):
                 raise LedgerError(f"„{signer.display_name}“ bestätigt Buchungen nur mit Passkey.")
 
 
@@ -419,7 +479,23 @@ def record_transaction(  # noqa: PLR0913 - keyword-only fields of one ledger wri
         reverses_id=reverses.id if reverses is not None else None,
         now=now,
     )
-    signatures = signer.sign(session, tx_hash(payload))
+    hash_hex = tx_hash(payload)
+    try:
+        signatures = signer.sign(session, hash_hex, payload)
+    except SignatureDeferred as deferred:
+        from glashaus.ledger.pending import prepare
+
+        # Check limits now, so the member is not asked to sign something that cannot be booked.
+        check_accounts(session, payload, enforce_overdraft=enforce_overdraft)
+        prepared = prepare(
+            session,
+            payload,
+            [],
+            status=PreparedStatus.AWAITING_SIGNATURE,
+            enforce_overdraft=enforce_overdraft,
+            valid_for=timedelta(minutes=10),
+        )
+        raise NeedsPasskey(prepared.id, deferred.account_id, hash_hex) from None
     return commit(session, payload, signatures, enforce_overdraft=enforce_overdraft)
 
 

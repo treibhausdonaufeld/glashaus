@@ -9,6 +9,7 @@ from nicegui import ui
 from sqlalchemy import select
 
 from glashaus import accounts as account_service
+from glashaus import passkeys
 from glashaus.api import master_key
 from glashaus.canonical import tx_hash
 from glashaus.categories import CATEGORIES, category_label, kind_label, source_label
@@ -20,6 +21,7 @@ from glashaus.ledger.export import check_database
 from glashaus.ledger.service import (
     LedgerError,
     balance_cents,
+    iso_z,
     keyring_for,
     signature_record,
 )
@@ -43,6 +45,7 @@ from glashaus.ui.common import (
     txn_table,
 )
 from glashaus.ui.house_pages import _dispute_view, checkpoint_rows, dispute_card
+from glashaus.ui.signing import browser_create, run_signed
 from glashaus.ui.theme import css_var
 from glashaus.verify import verify_signature
 
@@ -347,32 +350,32 @@ def send_page(request: Request):
         category = ui.select(CATEGORIES, label="Kategorie", value="other").classes("w-full")
         category.bind_visibility_from(kind, "value", value="transfer")
 
-        def book():
+        async def book():
             if not to_select.value or not _valid_amount(amount.value) or not reason.value.strip():
                 ui.notify("Bitte Empfänger, Betrag und Grund ausfüllen.", type="warning")
                 return
-            with session_scope() as db:
-                try:
-                    txn = flows.transfer(
-                        db,
-                        actor=db.get(Account, actor.account.id),
-                        is_admin=actor.is_admin,
-                        master_key=master_key(),
-                        from_account=db.get(Account, from_select.value),
-                        to_account=db.get(Account, to_select.value),
-                        amount_cents=flows.parse_amount(amount.value),
-                        reason=reason.value,
-                        category=category.value,
-                        kind=TxnKind(kind.value),
-                        idempotency_key=f"ui:{state['key']}",
-                        unit=unit,
-                    )
-                    txn_id = txn.id
-                except LedgerError as exc:
-                    db.rollback()
-                    ui.notify(str(exc), type="negative")
-                    dialog.close()
-                    return
+            dialog.close()
+
+            def action(db, me, signer):
+                return flows.transfer(
+                    db,
+                    actor=me,
+                    is_admin=actor.is_admin,
+                    master_key=master_key(),
+                    from_account=db.get(Account, from_select.value),
+                    to_account=db.get(Account, to_select.value),
+                    amount_cents=flows.parse_amount(amount.value),
+                    reason=reason.value,
+                    category=category.value,
+                    kind=TxnKind(kind.value),
+                    idempotency_key=f"ui:{state['key']}",
+                    unit=unit,
+                    signer=signer,
+                ).id
+
+            txn_id = await run_signed(actor.account.id, action)
+            if txn_id is None:
+                return
             ui.notify("Gebucht.", type="positive")
             ui.navigate.to(f"/tx/{txn_id}")
 
@@ -694,24 +697,21 @@ def txn_page(request: Request, txn_id: str):
                 ui.label("Buchung stornieren").classes("text-h6")
                 reason = ui.input("Grund", value="Irrtümlich gebucht").classes("w-full")
 
-                def do_reverse():
-                    with session_scope() as db:
-                        original = db.scalars(select(Txn).where(Txn.id == txn_id)).one()
-                        try:
-                            new = flows.reverse(
-                                db,
-                                actor=db.get(Account, actor.account.id),
-                                is_admin=True,
-                                master_key=master_key(),
-                                original=original,
-                                reason=reason.value,
-                            )
-                            new_id = new.id
-                        except LedgerError as exc:
-                            db.rollback()
-                            ui.notify(str(exc), type="negative")
-                            return
-                    ui.navigate.to(f"/tx/{new_id}")
+                async def do_reverse():
+                    def action(db, me, signer):
+                        return flows.reverse(
+                            db,
+                            actor=me,
+                            is_admin=True,
+                            master_key=master_key(),
+                            original=db.scalars(select(Txn).where(Txn.id == txn_id)).one(),
+                            reason=reason.value,
+                            signer=signer,
+                        ).id
+
+                    new_id = await run_signed(actor.account.id, action)
+                    if new_id:
+                        ui.navigate.to(f"/tx/{new_id}")
 
                 with ui.row():
                     ui.button("Stornieren", color="negative", on_click=do_reverse)
@@ -1087,4 +1087,98 @@ def settings_page(request: Request):
                 ui.notify("Gespeichert.", type="positive")
 
             ui.button("Speichern", on_click=save_threshold).props("outline")
+
+        passkey_section(actor)
     return None
+
+
+def passkey_section(actor) -> None:
+    @ui.refreshable
+    def section():
+        with session_scope() as db:
+            me = db.get(Account, actor.account.id)
+            keys = [
+                {
+                    "id": k.id,
+                    "label": k.label or "Passkey",
+                    "created": fmt_date(iso_z(k.created_at)),
+                }
+                for k in passkeys.active_passkeys(db, me)
+            ]
+            only = me.passkey_only
+        with ui.card().classes("w-full max-w-2xl").props("flat bordered"):
+            ui.label("Passkeys").classes("text-subtitle1")
+            ui.label(
+                "Mit einem Passkey signierst du Abbuchungen von deinem Konto auf deinem eigenen "
+                "Gerät (Fingerabdruck, Gesichtserkennung oder PIN). Dann kann niemand – auch "
+                "nicht der Server – in deinem Namen Geld abbuchen, ohne dass du es bestätigst. "
+                "Lege am besten zwei an (z. B. Handy und Laptop)."
+            ).classes("text-caption gh-muted")
+            for key in keys:
+                with ui.row().classes("items-center gap-3"):
+                    ui.icon("fingerprint")
+                    ui.label(key["label"]).classes("text-weight-medium")
+                    ui.label(f"seit {key['created']}").classes("text-caption gh-muted")
+
+                    def remove(key_id=key["id"]):
+                        with session_scope() as db:
+                            try:
+                                passkeys.revoke(db, db.get(Account, actor.account.id), key_id)
+                            except LedgerError as exc:
+                                db.rollback()
+                                ui.notify(str(exc), type="negative")
+                                return
+                        section.refresh()
+
+                    ui.button("Entfernen", on_click=remove).props("flat dense color=negative")
+            with ui.row().classes("items-end gap-2"):
+                label = ui.input("Name", placeholder="z. B. Handy").props("dense")
+
+                async def add():
+                    challenge = passkeys.new_challenge()
+                    with session_scope() as db:
+                        options = passkeys.creation_options(
+                            db, db.get(Account, actor.account.id), challenge
+                        )
+                    response = await browser_create(options)
+                    with session_scope() as db:
+                        try:
+                            passkeys.register(
+                                db,
+                                db.get(Account, actor.account.id),
+                                challenge,
+                                response,
+                                label.value or "Passkey",
+                            )
+                        except LedgerError as exc:
+                            db.rollback()
+                            ui.notify(str(exc), type="negative")
+                            return
+                    ui.notify("Passkey gespeichert.", type="positive")
+                    section.refresh()
+
+                ui.button("Passkey hinzufügen", icon="fingerprint", on_click=add).props("outline")
+
+            def toggle_only(e):
+                with session_scope() as db:
+                    try:
+                        passkeys.set_passkey_only(db, db.get(Account, actor.account.id), e.value)
+                    except LedgerError as exc:
+                        db.rollback()
+                        ui.notify(str(exc), type="negative")
+                        section.refresh()
+                        return
+                ui.notify("Gespeichert.", type="positive")
+
+            ui.switch(
+                "Nur mit Passkey: der Server-Schlüssel darf nichts mehr von meinem Konto abbuchen",
+                value=only,
+                on_change=toggle_only,
+            ).set_enabled(bool(keys) or only)
+            ui.label(
+                "Auch ohne diesen Schalter signierst du Abbuchungen mit dem Passkey, sobald du "
+                "einen hast. Mit dem Schalter sind sie über die API und von verbundenen Systemen "
+                "erst gültig, wenn du sie hier bestätigst."
+            ).classes("text-caption gh-muted")
+
+    section()

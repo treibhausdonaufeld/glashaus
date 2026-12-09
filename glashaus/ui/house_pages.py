@@ -17,7 +17,7 @@ from glashaus.db import session_scope
 from glashaus.keys import SERVICE_SCOPES, SigningKeyError, register_service_key
 from glashaus.ledger import disputes as dispute_service
 from glashaus.ledger import flows, house, pending
-from glashaus.ledger.service import LedgerError, ServerKeySigner, balance_cents
+from glashaus.ledger.service import LedgerError, ServerKeySigner, SystemSigner, balance_cents
 from glashaus.models import (
     Account,
     AccountCategory,
@@ -28,6 +28,7 @@ from glashaus.models import (
     Txn,
 )
 from glashaus.ui.common import fmt_date, fmt_thc, frame, guard
+from glashaus.ui.signing import run_signed
 
 SPLIT_CATEGORIES = ["meal", "groceries", "guest_room", "other"]
 DISPUTE_STATUS = {
@@ -234,21 +235,29 @@ def dispute_card(item: dict, actor, on_change) -> None:
             return
         note = ui.input("Anmerkung (optional)").classes("w-full")
 
-        def act(action: str):
+        async def act(action: str):
+            if action == "accept":
+
+                def accept(db, me, signer):
+                    return dispute_service.accept_dispute(
+                        db,
+                        db.get(Dispute, item["id"]),
+                        actor=me,
+                        is_admin=actor.is_admin,
+                        signer=signer,
+                        note=note.value,
+                    ).id
+
+                if await run_signed(actor.account.id, accept) is None:
+                    return
+                ui.notify("Storniert.", type="positive")
+                on_change()
+                return
             with session_scope() as db:
                 dispute = db.get(Dispute, item["id"])
                 me = db.get(Account, actor.account.id)
                 try:
-                    if action == "accept":
-                        dispute_service.accept_dispute(
-                            db,
-                            dispute,
-                            actor=me,
-                            is_admin=actor.is_admin,
-                            signer=ServerKeySigner(me, master_key()),
-                            note=note.value,
-                        )
-                    elif action == "reject":
+                    if action == "reject":
                         dispute_service.reject_dispute(
                             db, dispute, actor=me, is_admin=actor.is_admin, note=note.value
                         )
@@ -317,21 +326,15 @@ def open_page(request: Request):
                     ).classes("text-caption gh-muted")
                     note = ui.input("Grund für die Ablehnung (optional)").classes("w-full")
 
-                    def confirm(prepared_id=item["id"]):
-                        with session_scope() as db:
-                            me = db.get(Account, actor.account.id)
-                            try:
-                                txn = pending.confirm(
-                                    db,
-                                    db.get(PreparedTxn, prepared_id),
-                                    me,
-                                    ServerKeySigner(me, master_key()),
-                                )
-                                txn_id = txn.id
-                            except LedgerError as exc:
-                                _fail(db, exc)
-                                return
-                        ui.navigate.to(f"/tx/{txn_id}")
+                    async def confirm(prepared_id=item["id"]):
+                        def action(db, me, signer):
+                            return pending.confirm(
+                                db, db.get(PreparedTxn, prepared_id), me, signer
+                            ).id
+
+                        txn_id = await run_signed(actor.account.id, action)
+                        if txn_id:
+                            ui.navigate.to(f"/tx/{txn_id}")
 
                     def reject(prepared_id=item["id"], note=note):
                         with session_scope() as db:
@@ -538,7 +541,8 @@ def kassa_page(request: Request):
                                 db,
                                 p,
                                 initiator=me,
-                                signer=ServerKeySigner(me, master_key()),
+                                # Glashaus signs levies: the Kassa-Team member pays a share too.
+                                signer=SystemSigner(master_key()),
                                 idempotency_key=f"ui:{levy_key['key']}",
                                 reason=levy_reason.value,
                             )
